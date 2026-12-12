@@ -1,5 +1,9 @@
 // Pragmas example
-// Demonstrates #care, #strict, and #verbose directives
+// Demonstrates #care, #strict, and #verbose directives.
+//
+// #care on is the important one for people: it asks WokeLang to look after
+// the developer with supportive explanations and safe next steps, while
+// staying exact about consent and safety. You are welcome here.
 
 #care on;
 #strict on;
@@ -13,6 +17,13 @@ to main() {
 
     remember result = 42;
     print("Result: " + toString(result));
+
+    // Under #care on, this block is skipped unless "file.read" has been
+    // granted. WokeLang should explain that kindly; nothing in the block
+    // runs, and turning care off is not the intended way forward.
+    only if okay "file.read" {
+        print("Reading a file with permission.");
+    }
 
     give back 0;
 }

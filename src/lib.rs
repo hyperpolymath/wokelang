@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
 pub mod ast;
+pub mod care;
 pub mod dap;
 pub mod formatter;
 pub mod interpreter;
@@ -16,6 +17,7 @@ pub mod vm;
 pub mod worker;
 
 pub use ast::Program;
+pub use care::{care_enabled_message, consent_skipped_message, supportive_error_message, CareNotice, CareNoticeKind};
 pub use formatter::Formatter;
 pub use interpreter::Interpreter;
 pub use lexer::Lexer;

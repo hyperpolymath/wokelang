@@ -167,6 +167,31 @@ cargo run --release --bin woke -- run-vm hello.wbc
 | Carries emotional / authorial context alongside code.
 |===
 
+=== `#care on`: a safe space to learn and build
+
+`#care on;` is WokeLang's developer-experience promise, not merely an extra
+safety check. It says: *you are welcome here, and the language will help you
+keep going.*
+
+With care on, WokeLang aims to:
+
+* explain what happened in plain, supportive language rather than blaming the
+  developer;
+* suggest a safe next step, example or smaller experiment;
+* be permissive where exactness is not immediately needed, so learning is not
+  blocked by avoidable harshness;
+* stay exact where consent, safety or destructive operations are concerned;
+* skip an ungranted `only if okay "..."` block by default, while clearly
+  saying that nothing in the block ran and how permission could be granted;
+* treat a mistake as information, not as evidence that somebody is "no good at
+  maths" or "no good at programming".
+
+Care is for anxious, shy, depressed, paranoid, returning and brand-new
+developers, and for experienced developers having a difficult day. Turning
+care off is never the intended way to make progress; if care feels like a
+blockage, that is feedback about WokeLang's guidance, not a failure by the
+person using it.
+
 NOTE: Some surface features described in the language spec and research paper
 (for example a blockchain FFI bridge and a WASM target) are *design commitments*
 rather than production-ready integrations. See `EXPLAINME.adoc` for the honest
