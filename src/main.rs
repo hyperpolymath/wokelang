@@ -6,8 +6,8 @@ use clap::{Parser, Subcommand};
 use miette::Result;
 use std::path::PathBuf;
 use wokelang::{
-    disassemble as disasm_bytecode, BytecodeCompiler, Interpreter, Lexer, Linter,
-    Parser as WokeParser, Repl, TypeChecker,
+    disassemble as disasm_bytecode, supportive_error_message, BytecodeCompiler, Interpreter, Lexer,
+    Linter, Parser as WokeParser, Repl, TypeChecker,
 };
 
 mod sexpr;
@@ -182,15 +182,22 @@ fn run_program(file: &PathBuf) -> Result<()> {
     // Type check first
     let mut typechecker = TypeChecker::new();
     if let Err(e) = typechecker.check_program(&program) {
-        eprintln!("Type error: {}", e);
-        eprintln!("\nType checking failed. Not running.");
+        eprintln!(
+            "{}",
+            supportive_error_message("the types in this program", &e.to_string())
+        );
+        eprintln!("\nI have not run it yet, so nothing has changed.");
         return Ok(());
     }
 
     // Run the program
     let mut interpreter = Interpreter::new();
-    if let Err(e) = interpreter.run(&program) {
-        eprintln!("Runtime error: {}", e);
+    let result = interpreter.run(&program);
+    for notice in interpreter.take_care_notices() {
+        eprintln!("{}", notice);
+    }
+    if let Err(e) = result {
+        eprintln!("{}", supportive_error_message("this run", &e.to_string()));
     }
 
     Ok(())
@@ -273,13 +280,16 @@ fn run_vm(file: &PathBuf) -> Result<()> {
         buf
     };
 
-    // Use the vm::run_vm helper which compiles and runs
-    match wokelang::vm::run_vm(&source) {
-        Ok(result) => {
+    // Use the VM helper which compiles, runs and returns care notices.
+    match wokelang::vm::run_vm_with_care_notices(&source) {
+        Ok((result, notices)) => {
+            for notice in notices {
+                eprintln!("{}", notice);
+            }
             println!("{:?}", result);
         }
         Err(e) => {
-            eprintln!("VM error: {}", e);
+            eprintln!("{}", supportive_error_message("this VM run", &e));
         }
     }
 

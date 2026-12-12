@@ -86,7 +86,7 @@ link:Architecture.adoc[Architecture].
 
 | Pragmas
 | `#care on`, `#strict on`
-| Implemented (extra validation / warnings-as-errors)
+| `#care on` is developer-experience care: supportive guidance, consent safety and a safe space to learn; `#strict on` is stricter checking
 
 | WASM target
 | compile to WebAssembly
