@@ -17,7 +17,10 @@ pub mod vm;
 pub mod worker;
 
 pub use ast::Program;
-pub use care::{care_enabled_message, consent_skipped_message, supportive_error_message, CareNotice, CareNoticeKind};
+pub use care::{
+    care_enabled_message, consent_skipped_message, supportive_error_message, CareNotice,
+    CareNoticeKind,
+};
 pub use formatter::Formatter;
 pub use interpreter::Interpreter;
 pub use lexer::Lexer;
