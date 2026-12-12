@@ -68,6 +68,8 @@ pub struct VirtualMachine {
     /// Permissions granted for this run; seeds `CheckConsent`. Empty by default,
     /// so under `#care` consent is denied unless a permission was granted.
     granted: HashSet<String>,
+    /// Supportive care-mode notices, e.g. skipped consent blocks.
+    care_notices: Vec<crate::care::CareNotice>,
 }
 
 impl VirtualMachine {
@@ -79,7 +81,18 @@ impl VirtualMachine {
             frames: Vec::new(),
             globals: HashMap::new(),
             granted: HashSet::new(),
+            care_notices: Vec::new(),
         }
+    }
+
+    /// Supportive notices produced by care mode during execution.
+    pub fn care_notices(&self) -> &[crate::care::CareNotice] {
+        &self.care_notices
+    }
+
+    /// Take supportive care notices, leaving the VM ready to inspect/reuse.
+    pub fn take_care_notices(&mut self) -> Vec<crate::care::CareNotice> {
+        std::mem::take(&mut self.care_notices)
     }
 
     /// Run the program
@@ -470,6 +483,10 @@ impl VirtualMachine {
                     // if pre-granted (deny-by-default for the non-interactive VM,
                     // matching the interpreter's non-interactive consent path).
                     let granted = !self.program.care || self.granted.contains(&permission);
+                    if self.program.care && !granted {
+                        self.care_notices
+                            .push(crate::care::CareNotice::consent_skipped(&permission));
+                    }
                     self.push(Value::Bool(granted));
                 }
 

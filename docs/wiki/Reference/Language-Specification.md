@@ -455,10 +455,20 @@ pragma_directive = "care" | "strict" | "verbose" ;
 ```
 
 ```wokelang
-#care on;      // Enable caring mode (extra safety checks)
+#care on;      // Developer-experience care mode (see below)
 #verbose on;   // Enable verbose output
 #strict on;    // Enable strict type checking
 ```
+
+`#care on;` enables WokeLang's caring developer experience. It is a
+safe-space feature for the person writing code: supportive diagnostics,
+gentle coaching, suggested next steps and examples, permissiveness where
+exactness is not immediately required, and exactness where consent or safety
+requires it. In particular, an ungranted `only if okay "..."` block is
+skipped by default, but the implementation should explain that nothing in
+the block ran and how the developer may safely proceed. Care must not be
+presented as punishment, suspicion or a test of worthiness; its purpose is
+to help every developer feel wanted and able to continue.
 
 ---
 

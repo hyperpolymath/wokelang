@@ -20,6 +20,14 @@ use crate::parser::Parser;
 
 /// Compile and run WokeLang source code using the VM
 pub fn run_vm(source: &str) -> Result<Value, String> {
+    run_vm_with_care_notices(source).map(|(value, _notices)| value)
+}
+
+/// Compile and run WokeLang source, also returning supportive `#care on`
+/// notices (for example, why a consent block was safely skipped).
+pub fn run_vm_with_care_notices(
+    source: &str,
+) -> Result<(Value, Vec<crate::care::CareNotice>), String> {
     // Lex
     let lexer = Lexer::new(source);
     let tokens = lexer
@@ -42,7 +50,8 @@ pub fn run_vm(source: &str) -> Result<Value, String> {
 
     // Execute
     let mut vm = VirtualMachine::new(compiled);
-    vm.run().map_err(|e| format!("VM error: {}", e))
+    let value = vm.run().map_err(|e| format!("VM error: {}", e))?;
+    Ok((value, vm.take_care_notices()))
 }
 
 /// Compile WokeLang source to bytecode (without running)
@@ -230,6 +239,25 @@ mod tests {
             }
         "#;
         assert_eq!(run_vm(source).unwrap(), Value::Int(1));
+    }
+
+    #[test]
+    fn test_vm_care_notice_for_skipped_consent() {
+        let source = r#"
+            #care on;
+            to main() {
+                remember x = 1;
+                only if okay "file.read" {
+                    x = 99;
+                }
+                give back x;
+            }
+        "#;
+        let (value, notices) = run_vm_with_care_notices(source).unwrap();
+        assert_eq!(value, Value::Int(1));
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].message.contains("Care note"));
+        assert!(notices[0].message.contains("Nothing in the block ran"));
     }
 
     #[test]

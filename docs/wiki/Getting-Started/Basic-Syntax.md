@@ -262,10 +262,31 @@ thanks to {
 ## Pragmas
 
 ```wokelang
-#care on;      // Enable extra safety checks
+#care on;      // Developer-experience care: guidance, consent and safety
 #verbose on;   // Enable verbose output
 #strict on;    // Enable strict type checking
 ```
+
+### `#care on`: you are welcome here
+
+`#care on;` is not just an extra safety check. It is WokeLang's promise to
+look after the developer as well as the program.
+
+With care on, WokeLang should:
+
+- explain problems gently and plainly, without harsh or shaming feedback;
+- offer a safe next step, example or smaller thing to try;
+- be permissive where exactness is not immediately needed, so learning can
+  continue;
+- be exact where consent, safety or destructive operations need exactness;
+- skip an ungranted `only if okay "..."` block by default, while telling you
+  kindly that nothing in the block ran and how permission could be granted;
+- help you keep going if you feel anxious, shy, depressed, paranoid, rusty, or
+  worried that you are "no good at maths" or "no good at programming".
+
+A mistake is information, not a judgement. You should not need to turn care
+off to make progress. If care ever feels like an abrupt blockage rather than
+support, WokeLang's guidance needs improving.
 
 ---
 

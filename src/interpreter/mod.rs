@@ -128,6 +128,7 @@ pub struct Interpreter {
     in_loop_context: bool, // Track whether we're inside a loop
     capabilities: crate::security::CapabilityRegistry,
     pragmas: PragmaSettings,
+    care_notices: Vec<crate::care::CareNotice>,
     worker_defs: HashMap<String, Vec<Statement>>,
     stdlib: crate::stdlib::StdlibRegistry,
 }
@@ -141,9 +142,20 @@ impl Interpreter {
             in_loop_context: false,
             capabilities: crate::security::CapabilityRegistry::new(),
             pragmas: PragmaSettings::default(),
+            care_notices: Vec::new(),
             worker_defs: HashMap::new(),
             stdlib: crate::stdlib::StdlibRegistry::new(),
         }
+    }
+
+    /// Supportive notices produced by care mode during the latest run.
+    pub fn care_notices(&self) -> &[crate::care::CareNotice] {
+        &self.care_notices
+    }
+
+    /// Take supportive care notices, leaving the interpreter ready to reuse.
+    pub fn take_care_notices(&mut self) -> Vec<crate::care::CareNotice> {
+        std::mem::take(&mut self.care_notices)
     }
 
     /// Run a program
@@ -429,10 +441,13 @@ impl Interpreter {
                     // Care mode: check capability
                     match self.capabilities.request("main", &capability) {
                         Ok(()) => true,
-                        Err(e) => {
-                            if self.pragmas.verbose {
-                                println!("[consent] Permission denied: {}", e);
-                            }
+                        Err(_e) => {
+                            // Care still denies by default, but it explains
+                            // itself kindly instead of silently skipping or
+                            // presenting the developer with a blunt refusal.
+                            self.care_notices.push(crate::care::CareNotice::consent_skipped(
+                                &consent.permission,
+                            ));
                             false
                         }
                     }
@@ -455,10 +470,9 @@ impl Interpreter {
                     }
                     Ok(result)
                 } else {
-                    // Permission denied - skip block
-                    if self.pragmas.verbose {
-                        println!("[consent] Skipping block due to denied permission");
-                    }
+                    // Permission was not granted: skip the block and keep
+                    // the program moving. The care notice recorded above
+                    // explains what happened and how to proceed safely.
                     Ok(Value::Unit)
                 }
             }
@@ -1075,6 +1089,29 @@ mod tests {
     fn test_interpreter_new() {
         let interp = Interpreter::new();
         assert_eq!(interp.functions.len(), 0);
+    }
+
+    #[test]
+    fn test_care_notice_for_skipped_consent() {
+        let source = r#"
+            #care on;
+            to main() {
+                remember x = 1;
+                only if okay "file.read" {
+                    x = 99;
+                }
+                give back x;
+            }
+        "#;
+        let lexer = crate::lexer::Lexer::new(source);
+        let tokens = lexer.tokenize().unwrap();
+        let mut parser = crate::parser::Parser::new(tokens, source);
+        let program = parser.parse().unwrap();
+        let mut interp = Interpreter::new();
+        assert_eq!(interp.run(&program).unwrap(), Value::Int(1));
+        assert_eq!(interp.care_notices().len(), 1);
+        assert!(interp.care_notices()[0].message.contains("Care note"));
+        assert!(interp.care_notices()[0].message.contains("file.read"));
     }
 
     #[test]
