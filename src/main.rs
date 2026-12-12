@@ -6,8 +6,8 @@ use clap::{Parser, Subcommand};
 use miette::Result;
 use std::path::PathBuf;
 use wokelang::{
-    disassemble as disasm_bytecode, supportive_error_message, BytecodeCompiler, Interpreter,
-    Lexer, Linter, Parser as WokeParser, Repl, TypeChecker,
+    disassemble as disasm_bytecode, supportive_error_message, BytecodeCompiler, Interpreter, Lexer,
+    Linter, Parser as WokeParser, Repl, TypeChecker,
 };
 
 mod sexpr;
@@ -182,7 +182,10 @@ fn run_program(file: &PathBuf) -> Result<()> {
     // Type check first
     let mut typechecker = TypeChecker::new();
     if let Err(e) = typechecker.check_program(&program) {
-        eprintln!("{}", supportive_error_message("the types in this program", &e.to_string()));
+        eprintln!(
+            "{}",
+            supportive_error_message("the types in this program", &e.to_string())
+        );
         eprintln!("\nI have not run it yet, so nothing has changed.");
         return Ok(());
     }
