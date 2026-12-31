@@ -329,7 +329,7 @@ impl fmt::Display for Value {
             }
             Value::VmClosure { func_idx, .. } => write!(f, "<vm-closure {}>", func_idx),
             Value::Missing(numbers) => {
-                let numbers: Vec<String> = numbers.iter().map(|n| n.to_string()).collect();
+                let numbers: Vec<String> = numbers.iter().map(usize::to_string).collect();
                 write!(f, "[missing, see {}]", numbers.join(" and "))
             }
         }

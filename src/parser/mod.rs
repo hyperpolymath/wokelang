@@ -45,6 +45,9 @@ pub struct Parser<'a> {
     /// Set when reading leniently: a statement that cannot be read becomes a gap
     /// and is recorded here, instead of ending the parse.
     problems: Option<Problems>,
+    /// Characters that could not be read, in order: where each was, and its
+    /// problem's number. A statement takes the ones that fall inside it.
+    strays: Vec<(usize, usize)>,
 }
 
 /// Operator precedence levels (higher = tighter binding)
@@ -73,18 +76,31 @@ impl<'a> Parser<'a> {
             current: 0,
             no_struct_literal: false,
             problems: None,
+            strays: Vec::new(),
         }
     }
 
     /// Parse a complete program, leaving out what cannot be read. Each omission
-    /// is added to `problems`.
-    pub fn parse_leniently(&mut self, problems: &mut Problems) -> Program {
+    /// is added to `problems`. `strays` are the characters the lexer left out.
+    pub fn parse_leniently(
+        &mut self,
+        problems: &mut Problems,
+        strays: Vec<(usize, usize)>,
+    ) -> Program {
+        self.strays = strays;
         self.problems = Some(std::mem::take(problems));
         let mut items = Vec::new();
         while !self.is_at_end() {
             let from = self.current;
             match self.parse_top_level_item() {
-                Ok(item) => items.push(item),
+                Ok(mut item) => {
+                    if let (Some(number), TopLevelItem::ConstDef(c)) =
+                        (self.take_stray(from), &mut item)
+                    {
+                        c.value.node = Expr::Identifier(format!("?{number}"));
+                    }
+                    items.push(item);
+                }
                 Err(error) => {
                     self.note(&error);
                     self.no_struct_literal = false;
@@ -97,6 +113,20 @@ impl<'a> Parser<'a> {
         }
         *problems = self.problems.take().unwrap_or_default();
         Program { items }
+    }
+
+    /// Take the unreadable characters inside the tokens from `from` up to here,
+    /// counting any just before the first of them on the same line. Returns the
+    /// number of the first. Nested statements have already taken theirs.
+    fn take_stray(&mut self, from: usize) -> Option<usize> {
+        let first = self.tokens[from].span.start;
+        let line = self.source[..first].rfind('\n').map_or(0, |n| n + 1);
+        let before = from.checked_sub(1).map_or(0, |i| self.tokens[i].span.end);
+        let last = self.tokens[self.current.max(from + 1) - 1].span.end;
+        let inside = line.max(before)..last;
+        let number = self.strays.iter().find(|s| inside.contains(&s.0))?.1;
+        self.strays.retain(|s| !inside.contains(&s.0));
+        Some(number)
     }
 
     fn note(&mut self, error: &ParseError) -> usize {
@@ -154,7 +184,12 @@ impl<'a> Parser<'a> {
             }
             self.current += 1;
         }
+        self.take_stray(from);
+        self.gap_for(from, number)
+    }
 
+    /// The gap itself, for the statement in the tokens from `from` up to here.
+    fn gap_for(&self, from: usize, number: usize) -> Statement {
         let missing =
             |span: &Span| Spanned::new(Expr::Identifier(format!("?{number}")), span.clone());
         let span =
@@ -770,7 +805,11 @@ impl<'a> Parser<'a> {
             // No progress is possible at a `}` or the end: let the caller see it.
             Err(error) if self.is_at_end() && from == self.current => Err(error),
             Err(error) => Ok(self.gap(from, &error)),
-            ok => ok,
+            // It reads well only because something in it was left out.
+            Ok(statement) => match self.take_stray(from) {
+                Some(number) => Ok(self.gap_for(from, number)),
+                None => Ok(statement),
+            },
         }
     }
 

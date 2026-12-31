@@ -147,9 +147,7 @@ fn workers_carry_on_and_are_granted_nothing() {
         "#care or;\nworker w {\n    only if okay \"file.write\" { print(\"inside\"); }\n    remember a = 1 / 0;\n    print(\"worked\");\n}\nto main() { spawn worker w; }\n",
     );
     assert_eq!(ran.out, ["worked"]);
-    assert!(ran
-        .report
-        .contains("Worker w carried on past: Division by zero"));
+    assert!(ran.report.contains("Line 4: Division by zero"));
 }
 
 #[test]
@@ -267,4 +265,63 @@ fn a_half_typed_program_always_ends() {
         wokelang::anything_goes::read(&changed);
     }
     assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+#[test]
+fn an_unreadable_character_is_not_read_around() {
+    let ran = goes(
+        "stray",
+        "to main() {\n    remember x = 1 $ + 2;\n    print(x);\n    remember y = 1;\n    when y $ > 0 {\n        y = 5;\n    }\n    print(y);\n    $\n    print(\"fine\");\n}\n",
+    );
+    assert_eq!(ran.out, ["[missing, see 1]", "[missing, see 2]", "fine"]);
+    assert!(ran.report.contains("I could not read `$`"));
+}
+
+#[test]
+fn both_branches_count_when_neither_is_chosen() {
+    let ran = goes(
+        "both-branches",
+        "to choose() {\n    when 1 / 0 > 0 { give back 1; } otherwise { total = 2; }\n}\nto main() {\n    remember total = 1;\n    choose();\n    print(total);\n}\n",
+    );
+    assert_eq!(ran.out, ["[missing, see 1]"]);
+}
+
+#[test]
+fn a_skipped_call_does_not_touch_names_of_its_own() {
+    let ran = goes(
+        "own-names",
+        "to change(x) {\n    x = 2;\n    remember y = 3;\n    y = 4;\n    z = 5;\n}\nto main() {\n    remember x = 1;\n    remember y = 1;\n    remember z = 1;\n    when 1 / 0 > 0 { change(0); }\n    print(x);\n    print(y);\n    print(z);\n}\n",
+    );
+    assert_eq!(ran.out, ["1", "1", "[missing, see 1]"]);
+}
+
+#[test]
+fn an_earlier_problem_is_kept_when_a_change_might_not_have_happened() {
+    let ran = goes(
+        "kept",
+        "to main() {\n    remember x = 1 / 0;\n    when 2 / 0 > 0 { x = 2; }\n    print(x);\n}\n",
+    );
+    assert_eq!(ran.out, ["[missing, see 1 and 2]"]);
+}
+
+#[test]
+fn a_number_means_the_same_problem_in_a_worker() {
+    let ran = goes(
+        "worker-numbers",
+        "worker w {\n    remember a = * 3;\n    remember b = 1 / 0;\n    print(a);\n    print(b);\n}\nto main() { spawn worker w; }\n",
+    );
+    assert_eq!(ran.out, ["[missing, see 1]", "[missing, see 2]"]);
+    assert!(ran.report.contains("2. Line 3: Division by zero"));
+}
+
+#[test]
+fn a_missing_message_arrives_and_an_unsent_one_is_not_waited_for() {
+    let ran = goes(
+        "channel",
+        "to main() {\n    remember ch = makeChan();\n    chanSend(ch, 1 / 0);\n    print(chanRecv(ch));\n    when 2 / 0 > 0 { chanSend(ch, 1); }\n    print(chanRecv(ch));\n    print(\"done\");\n}\n",
+    );
+    assert_eq!(ran.out.len(), 3, "{:?}", ran.out);
+    assert!(ran.out[0].contains("[missing, see 1]"));
+    assert_eq!(ran.out[1..], ["[missing, see 3]", "done"]);
+    assert!(ran.report.contains("Nothing arrived on this channel"));
 }

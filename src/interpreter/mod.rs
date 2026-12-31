@@ -9,7 +9,8 @@ pub mod value;
 pub use value::{CapturedEnv, ChannelHandle, Closure, Value};
 
 use crate::anything_goes::{
-    describe_worker, Problems, DEPTH_LIMIT, TURNS_AFTER_A_PROBLEM, TURNS_WITH_PROBLEMS,
+    Problems, SharedProblems, CHANNEL_WAIT_MS, DEPTH_LIMIT, TURNS_AFTER_A_PROBLEM,
+    TURNS_WITH_PROBLEMS,
 };
 use crate::ast::*;
 use std::cell::RefCell;
@@ -126,7 +127,8 @@ impl Default for PragmaSettings {
 /// State for an anything-goes run (see `crate::anything_goes`).
 #[derive(Debug, Default)]
 struct AnythingGoes {
-    problems: Problems,
+    /// Shared with the workers, so that a number means one problem everywhere.
+    problems: SharedProblems,
     /// Above zero inside `attempt safely`, where the program handles its own
     /// problems and they must reach it.
     attempts: usize,
@@ -178,6 +180,10 @@ impl Interpreter {
     /// An interpreter that carries on past problems. Permissions are refused
     /// rather than asked for, whatever the program's pragmas say.
     pub fn anything_goes(problems: Problems) -> Self {
+        Self::anything_goes_sharing(SharedProblems::new(problems))
+    }
+
+    fn anything_goes_sharing(problems: SharedProblems) -> Self {
         let mut interpreter = Self::new();
         interpreter.capabilities.set_interactive(false);
         interpreter.capabilities.set_default_consent(false);
@@ -191,8 +197,8 @@ impl Interpreter {
     /// Take the problems found by an anything-goes run.
     pub fn take_problems(&mut self) -> Problems {
         self.goes
-            .as_mut()
-            .map(|g| std::mem::take(&mut g.problems))
+            .as_ref()
+            .map(|g| g.problems.so_far())
             .unwrap_or_default()
     }
 
@@ -251,15 +257,33 @@ impl Interpreter {
     /// Statements were not run because of `numbers`: mark everything they could
     /// have changed as missing, so that no stale value looks sound.
     fn skip(&mut self, statements: &[Statement], numbers: &BTreeSet<usize>) {
+        self.skip_all(&[statements], numbers);
+    }
+
+    /// The same for branches of which any one might have run. They are looked at
+    /// together: that one of them returns says nothing about the others.
+    fn skip_all(&mut self, branches: &[&[Statement]], numbers: &BTreeSet<usize>) {
         let mut effects = Effects::default();
-        effects.of_statements(statements, &self.functions, true);
+        for statements in branches {
+            effects.of_statements(statements, &self.functions, true);
+        }
         let missing = Value::Missing(numbers.clone());
         for name in effects.declares {
             self.environment.borrow_mut().define(name, missing.clone());
         }
         for name in effects.assigns {
+            // It might not have been set, so what it already lacked still counts.
+            let before = self.environment.borrow().get(&name);
+            let unintroduced = self.is_unintroduced(&name);
+            let all = &before.map(|v| v.missing()).unwrap_or_default() | numbers;
+            if let (true, Some(g)) = (unintroduced, &mut self.goes) {
+                g.unintroduced.insert(name.clone(), all.clone());
+            }
             // Unknown names belong to a function that never ran.
-            let _ = self.environment.borrow_mut().set(&name, missing.clone());
+            let _ = self
+                .environment
+                .borrow_mut()
+                .set(&name, Value::Missing(all));
         }
         if effects.returns {
             self.control_flow = ControlFlow::Return(missing);
@@ -279,6 +303,20 @@ impl Interpreter {
             let in_loop = std::mem::replace(&mut self.in_loop_context, false);
             self.skip(body, &numbers);
             self.in_loop_context = in_loop;
+        }
+    }
+
+    /// Receive a message, but do not wait for ever for one that a skipped
+    /// statement would have sent.
+    fn receive_or_give_up(&mut self, mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+        if args.len() == 1 {
+            args.push(Value::Int(CHANNEL_WAIT_MS));
+        }
+        match crate::stdlib::chan::recv_timeout(&args, &mut self.capabilities) {
+            Ok(Value::Oops(why)) if why == "timeout" => Err(RuntimeError::new(
+                "Nothing arrived on this channel, so I stopped waiting".to_string(),
+            )),
+            other => other.map_err(|e| RuntimeError::new(format!("Stdlib error: {e}"))),
         }
     }
 
@@ -502,10 +540,8 @@ impl Interpreter {
                 if let Value::Missing(numbers) = &condition {
                     // Neither branch: choosing one would be a guess.
                     self.reach(&condition, &conditional.span);
-                    self.skip(&conditional.then_branch, numbers);
-                    if matches!(self.control_flow, ControlFlow::None) {
-                        self.skip(conditional.else_branch.as_deref().unwrap_or(&[]), numbers);
-                    }
+                    let otherwise = conditional.else_branch.as_deref().unwrap_or(&[]);
+                    self.skip_all(&[&conditional.then_branch, otherwise], numbers);
                     return Ok(condition);
                 }
 
@@ -766,17 +802,16 @@ impl Interpreter {
 
                 let worker_name_clone = worker_name.clone();
                 let verbose = self.pragmas.verbose;
-                let goes = self.goes.is_some();
+                let problems = self.goes.as_ref().map(|g| g.problems.clone());
 
                 // Workers execute in background threads
                 // For message passing, users should create channels in the main scope
                 // and pass them to workers as needed (channels are designed for this)
                 let handle = std::thread::spawn(move || {
                     // Create new interpreter for this worker
-                    let mut worker_interp = if goes {
-                        Interpreter::anything_goes(Problems::default())
-                    } else {
-                        Interpreter::new()
+                    let mut worker_interp = match problems {
+                        Some(problems) => Interpreter::anything_goes_sharing(problems),
+                        None => Interpreter::new(),
                     };
                     worker_interp.pragmas.verbose = verbose;
 
@@ -793,11 +828,6 @@ impl Interpreter {
                                 return;
                             }
                         }
-                    }
-
-                    let problems = worker_interp.take_problems();
-                    if !problems.list.is_empty() {
-                        eprintln!("{}", describe_worker(&worker_name_clone, &problems));
                     }
 
                     if verbose {
@@ -856,11 +886,9 @@ impl Interpreter {
                 let value = self.eval_expr(&decide.scrutinee)?;
                 if let Some(Value::Missing(numbers)) = self.follows(&[&value]) {
                     self.reach(&value, &decide.span);
-                    for arm in &decide.arms {
-                        if matches!(self.control_flow, ControlFlow::None) {
-                            self.skip(&arm.body, &numbers);
-                        }
-                    }
+                    let arms: Vec<&[Statement]> =
+                        decide.arms.iter().map(|arm| arm.body.as_slice()).collect();
+                    self.skip_all(&arms, &numbers);
                     return Ok(Value::Missing(numbers));
                 }
 
@@ -963,7 +991,13 @@ impl Interpreter {
                         self.reach(arg, &expr.span);
                     }
                 } else if !self.functions.contains_key(func_name) {
-                    let args: Vec<&Value> = arg_vals.iter().collect();
+                    let sends = matches!(func_name.as_str(), "chanSend" | "std.chan.send");
+                    // A message stays inside the program, so a missing one is
+                    // sent on. Dropping it would leave the receiver waiting.
+                    let args: Vec<&Value> = arg_vals
+                        .iter()
+                        .take(if sends { 1 } else { arg_vals.len() })
+                        .collect();
                     if let Some(missing) = self.follows(&args) {
                         return Ok(missing);
                     }
@@ -1027,6 +1061,11 @@ impl Interpreter {
                         return Ok(Value::Oops(msg));
                     }
                     _ => {}
+                }
+
+                let receives = matches!(func_name.as_str(), "chanRecv" | "std.chan.recv");
+                if self.goes.is_some() && receives {
+                    return self.receive_or_give_up(arg_vals);
                 }
 
                 // Check stdlib functions
@@ -1468,6 +1507,8 @@ struct Effects {
     returns: bool,
     leaves_loop: bool,
     seen: HashSet<String>,
+    /// Inside a function they call: its own names, which hide the caller's.
+    hidden: HashSet<String>,
 }
 
 impl Effects {
@@ -1480,9 +1521,11 @@ impl Effects {
         functions: &HashMap<String, FunctionDef>,
         own: bool,
     ) {
+        let outside = self.hidden.clone();
         for statement in statements {
             self.of_statement(statement, functions, own);
         }
+        self.hidden = outside;
     }
 
     fn of_loop(&mut self, body: &[Statement], functions: &HashMap<String, FunctionDef>, own: bool) {
@@ -1500,13 +1543,17 @@ impl Effects {
     ) {
         match statement {
             Statement::VarDecl(v) => {
+                self.of_expr(&v.value, functions);
                 if own {
                     self.declares.insert(v.name.clone());
+                } else {
+                    self.hidden.insert(v.name.clone());
                 }
-                self.of_expr(&v.value, functions);
             }
             Statement::Assignment(a) => {
-                self.assigns.insert(a.target.clone());
+                if !self.hidden.contains(&a.target) {
+                    self.assigns.insert(a.target.clone());
+                }
                 self.of_expr(&a.value, functions);
             }
             Statement::Return(r) => {
@@ -1554,7 +1601,12 @@ impl Effects {
                 }
                 if self.seen.insert(name.clone()) {
                     if let Some(function) = functions.get(name) {
+                        // Only its own names count, not those of a function
+                        // that called it, because it is looked at once.
+                        let names = function.params.iter().map(|p| p.name.clone());
+                        let outside = std::mem::replace(&mut self.hidden, names.collect());
                         self.of_statements(&function.body, functions, false);
+                        self.hidden = outside;
                     }
                 }
             }

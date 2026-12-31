@@ -21,6 +21,7 @@ use crate::lexer::Lexer;
 use crate::parser::{ParseError, Parser};
 use crate::typechecker::TypeChecker;
 use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// How deep calls may nest before the run stops.
 pub const DEPTH_LIMIT: usize = 400;
@@ -28,6 +29,8 @@ pub const DEPTH_LIMIT: usize = 400;
 pub const TURNS_WITH_PROBLEMS: usize = 1000;
 /// How many turns it may take once it has met any problem at all.
 pub const TURNS_AFTER_A_PROBLEM: usize = 100_000;
+/// How long to wait for a message before giving it up, in milliseconds.
+pub const CHANNEL_WAIT_MS: i64 = 2000;
 /// Stack for the run. The depth limit has to be reached before the stack ends.
 const STACK_BYTES: usize = 512 * 1024 * 1024;
 
@@ -80,6 +83,33 @@ impl Problems {
     }
 }
 
+/// The problems of one program, shared by its main run and its workers.
+#[derive(Debug, Clone, Default)]
+pub struct SharedProblems(Arc<Mutex<Problems>>);
+
+impl SharedProblems {
+    pub fn new(problems: Problems) -> Self {
+        Self(Arc::new(Mutex::new(problems)))
+    }
+
+    fn list(&self) -> MutexGuard<'_, Problems> {
+        // A worker that crashed while noting a problem spoils nothing.
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn note(&self, what: String, span: Span) -> usize {
+        self.list().note(what, span)
+    }
+
+    pub fn reach(&self, numbers: &BTreeSet<usize>, at: usize) {
+        self.list().reach(numbers, at);
+    }
+
+    pub fn so_far(&self) -> Problems {
+        self.list().clone()
+    }
+}
+
 /// What an anything-goes run found.
 #[derive(Debug, Clone)]
 pub struct Outcome {
@@ -102,14 +132,15 @@ impl Outcome {
 pub fn read(source: &str) -> (Program, Problems) {
     let mut problems = Problems::default();
     let (tokens, strays) = Lexer::new(source).tokenize_leniently();
-    for span in strays {
-        let found = source.get(span.clone()).unwrap_or("?").to_string();
-        problems.note(
-            format!("I could not read `{found}`, so I left it out"),
-            span,
-        );
-    }
-    let program = Parser::new(tokens, source).parse_leniently(&mut problems);
+    let strays = strays
+        .into_iter()
+        .map(|span| {
+            let found = source.get(span.clone()).unwrap_or("?").to_string();
+            let number = problems.note(format!("I could not read `{found}`"), span.clone());
+            (span.start, number)
+        })
+        .collect();
+    let program = Parser::new(tokens, source).parse_leniently(&mut problems, strays);
     (program, problems)
 }
 
@@ -130,20 +161,13 @@ pub fn describe(error: &ParseError) -> (String, Span) {
     (what, span.offset()..span.offset() + span.len())
 }
 
-/// A worker runs on its own, so its problems are said when it finishes. Its
-/// numbers are its own, not those of the main report.
-pub fn describe_worker(name: &str, problems: &Problems) -> String {
-    let what: Vec<&str> = problems.list.iter().map(|p| p.what.as_str()).collect();
-    format!("Worker {name} carried on past: {}", what.join("; "))
-}
-
 /// Run a program as far as it will go. Printed output goes to stdout as usual.
 pub fn run(source: &str) -> Outcome {
     let source = source.to_string();
     let run = std::thread::Builder::new()
         .stack_size(STACK_BYTES)
         .spawn(move || run_here(&source))
-        .map(|handle| handle.join());
+        .map(std::thread::JoinHandle::join);
     match run {
         Ok(Ok(outcome)) => outcome,
         _ => Outcome {
@@ -213,7 +237,7 @@ pub fn report(source: &str, outcome: &Outcome) -> String {
         out.push('\n');
         let lines: BTreeSet<usize> = p.reached.iter().map(|at| line_of(source, *at)).collect();
         if !lines.is_empty() {
-            let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+            let lines: Vec<String> = lines.iter().map(usize::to_string).collect();
             let word = if lines.len() == 1 { "line" } else { "lines" };
             out.push_str(&format!("     It affected {word} {}.\n", lines.join(", ")));
         }
