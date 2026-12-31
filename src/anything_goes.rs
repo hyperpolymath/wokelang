@@ -118,13 +118,18 @@ pub struct Outcome {
     pub type_note: Option<String>,
     /// Set if the run stopped early: `complain`, or calls nested too deep.
     pub stopped: Option<String>,
+    /// Workers that did not finish, or stopped early.
+    pub worker_notes: Vec<String>,
     /// Skipped consent blocks and similar.
     pub care_notes: Vec<String>,
 }
 
 impl Outcome {
     pub fn is_clean(&self) -> bool {
-        self.problems.list.is_empty() && self.type_note.is_none() && self.stopped.is_none()
+        self.problems.list.is_empty()
+            && self.type_note.is_none()
+            && self.stopped.is_none()
+            && self.worker_notes.is_empty()
     }
 }
 
@@ -177,6 +182,7 @@ pub fn run(source: &str) -> Outcome {
                 "WokeLang itself went wrong while running this. That is our bug, not yours"
                     .to_string(),
             ),
+            worker_notes: Vec::new(),
             care_notes: Vec::new(),
         },
     }
@@ -195,7 +201,7 @@ fn run_here(source: &str) -> Outcome {
     };
     let mut interpreter = Interpreter::anything_goes(problems);
     let result = interpreter.run(&program);
-    interpreter.wait_for_workers(std::time::Duration::from_secs(2));
+    let worker_notes = interpreter.wait_for_workers(std::time::Duration::from_secs(2));
     let care_notes = interpreter
         .take_care_notices()
         .iter()
@@ -208,6 +214,7 @@ fn run_here(source: &str) -> Outcome {
         problems,
         type_note,
         stopped: result.err().map(|e| e.message),
+        worker_notes,
         care_notes,
     }
 }
@@ -250,6 +257,9 @@ pub fn report(source: &str, outcome: &Outcome) -> String {
     }
     if let Some(s) = &outcome.stopped {
         out.push_str(&format!("\n  I stopped early: {s}\n"));
+    }
+    for note in &outcome.worker_notes {
+        out.push_str(&format!("\n  {note}.\n"));
     }
     out.push_str(
         "\nNothing was guessed. Anything shown as [missing ...] comes from the numbered problem.\n",

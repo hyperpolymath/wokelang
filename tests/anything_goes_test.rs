@@ -325,3 +325,43 @@ fn a_missing_message_arrives_and_an_unsent_one_is_not_waited_for() {
     assert_eq!(ran.out[1..], ["[missing, see 3]", "done"]);
     assert!(ran.report.contains("Nothing arrived on this channel"));
 }
+
+#[test]
+fn what_follows_a_return_that_might_have_happened_is_missing() {
+    let ran = goes(
+        "maybe-returned",
+        "to choose() {\n    first = 2;\n    when 1 / 0 > 0 { give back 0; }\n    total = 2;\n}\nto main() {\n    remember first = 1;\n    remember total = 1;\n    choose();\n    print(first);\n    print(total);\n}\n",
+    );
+    assert_eq!(ran.out, ["2", "[missing, see 1]"]);
+}
+
+#[test]
+fn what_follows_a_complaint_that_might_have_happened_is_missing() {
+    let ran = goes(
+        "maybe-complained",
+        "to main() {\n    remember gap = 1 / 0;\n    remember first = 1;\n    remember total = 1;\n    attempt safely {\n        first = 2;\n        when gap > 0 { complain \"no\"; }\n        total = 2;\n    } or reassure \"fine\";\n    print(first);\n    print(total);\n}\n",
+    );
+    assert_eq!(ran.out, ["2", "[missing, see 1]"]);
+}
+
+#[test]
+fn a_name_introduced_after_all_can_be_set() {
+    let ran = goes(
+        "introduced-late",
+        "to other() { remember x = 9; }\nto main() {\n    x = 1;\n    other();\n    x = 5;\n    print(x);\n    remember x = x;\n    x = 2;\n    print(x);\n}\n",
+    );
+    assert_eq!(ran.out.len(), 2);
+    assert!(ran.out[0].starts_with("[missing"));
+    assert_eq!(ran.out[1], "2");
+}
+
+#[test]
+fn a_worker_that_does_not_finish_is_not_called_clean() {
+    let ran = goes(
+        "slow-worker",
+        "worker w {\n    remember ch = makeChan();\n    chanRecvTimeout(ch, 4000);\n    print(1 / 0);\n}\nworker v { complain \"enough\"; }\nto main() { spawn worker w; spawn worker v; }\n",
+    );
+    assert!(!ran.report.contains("nothing was missing"));
+    assert!(ran.report.contains("Worker w had not finished"));
+    assert!(ran.report.contains("Worker v stopped early: enough"));
+}

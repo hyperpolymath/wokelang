@@ -43,6 +43,10 @@ impl std::error::Error for RuntimeError {}
 pub struct Environment {
     bindings: HashMap<String, Value>,
     parent: Option<Rc<RefCell<Environment>>>,
+    /// Names assigned to here but never introduced (anything-goes runs only).
+    /// They stay missing: setting one again must not make a misspelling look
+    /// like a variable.
+    unintroduced: HashSet<String>,
 }
 
 impl Environment {
@@ -50,6 +54,7 @@ impl Environment {
         Self {
             bindings: HashMap::new(),
             parent: None,
+            unintroduced: HashSet::new(),
         }
     }
 
@@ -57,11 +62,29 @@ impl Environment {
         Self {
             bindings: HashMap::new(),
             parent: Some(parent),
+            unintroduced: HashSet::new(),
         }
     }
 
     pub fn define(&mut self, name: String, value: Value) {
+        self.unintroduced.remove(&name);
         self.bindings.insert(name, value);
+    }
+
+    /// Give a missing value to a name that was never introduced.
+    fn define_unintroduced(&mut self, name: &str, value: Value) {
+        self.define(name.to_string(), value);
+        self.unintroduced.insert(name.to_string());
+    }
+
+    fn is_unintroduced(&self, name: &str) -> bool {
+        if self.bindings.contains_key(name) {
+            return self.unintroduced.contains(name);
+        }
+        match &self.parent {
+            Some(parent) => parent.borrow().is_unintroduced(name),
+            None => false,
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<Value> {
@@ -140,10 +163,13 @@ struct AnythingGoes {
     /// How often a problem has come up, and the number of the latest one.
     met: usize,
     latest: usize,
-    /// Names assigned to but never introduced. They stay missing: setting one
-    /// again must not make a misspelling look like a variable.
-    unintroduced: HashMap<String, BTreeSet<usize>>,
-    workers: Vec<std::thread::JoinHandle<()>>,
+    /// A skipped branch would have returned: whether the rest of the function
+    /// should have run is unknown.
+    maybe_returned: Option<BTreeSet<usize>>,
+    /// The same for a skipped `complain` and the rest of its `attempt`.
+    maybe_complained: Option<BTreeSet<usize>>,
+    /// Each worker's name, and why it stopped early if it did.
+    workers: Vec<(String, std::thread::JoinHandle<Option<String>>)>,
 }
 
 /// The interpreter
@@ -219,21 +245,34 @@ impl Interpreter {
         }
     }
 
-    /// Give workers a moment to finish, so that their problems are seen.
-    pub fn wait_for_workers(&mut self, at_most: std::time::Duration) {
-        let Some(g) = &mut self.goes else { return };
+    /// Give workers a moment to finish, so that their problems are seen. Says
+    /// which of them did not finish, or stopped early.
+    pub fn wait_for_workers(&mut self, at_most: std::time::Duration) -> Vec<String> {
         let started = std::time::Instant::now();
-        while g.workers.iter().any(|w| !w.is_finished()) && started.elapsed() < at_most {
+        let workers = match &mut self.goes {
+            Some(g) => std::mem::take(&mut g.workers),
+            None => Vec::new(),
+        };
+        while workers.iter().any(|(_, w)| !w.is_finished()) && started.elapsed() < at_most {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-    }
-
-    fn is_unintroduced(&self, name: &str) -> bool {
-        let numbers = self.goes.as_ref().and_then(|g| g.unintroduced.get(name));
-        match (numbers, self.environment.borrow().get(name)) {
-            (Some(numbers), Some(Value::Missing(now))) => *numbers == now,
-            _ => false,
+        let mut notes = Vec::new();
+        for (name, worker) in workers {
+            if !worker.is_finished() {
+                notes.push(format!(
+                    "Worker {name} had not finished, and I stopped waiting for it. It may have had problems that are not listed"
+                ));
+                continue;
+            }
+            match worker.join() {
+                Ok(None) => {}
+                Ok(Some(why)) => notes.push(format!("Worker {name} stopped early: {why}")),
+                Err(_) => notes.push(format!(
+                    "WokeLang itself went wrong in worker {name}. That is our bug, not yours"
+                )),
+            }
         }
+        notes
     }
 
     fn problems_met(&self) -> usize {
@@ -263,36 +302,46 @@ impl Interpreter {
     /// The same for branches of which any one might have run. They are looked at
     /// together: that one of them returns says nothing about the others.
     fn skip_all(&mut self, branches: &[&[Statement]], numbers: &BTreeSet<usize>) {
-        let mut effects = Effects::default();
-        for statements in branches {
-            effects.of_statements(statements, &self.functions, true);
-        }
-        let missing = Value::Missing(numbers.clone());
-        for name in effects.declares {
-            self.environment.borrow_mut().define(name, missing.clone());
-        }
-        for name in effects.assigns {
-            // It might not have been set, so what it already lacked still counts.
-            let before = self.environment.borrow().get(&name);
-            let unintroduced = self.is_unintroduced(&name);
-            let all = &before.map(|v| v.missing()).unwrap_or_default() | numbers;
-            if let (true, Some(g)) = (unintroduced, &mut self.goes) {
-                g.unintroduced.insert(name.clone(), all.clone());
+        let effects = self.mark(branches, numbers, true);
+        if let Some(g) = &mut self.goes {
+            if effects.returns {
+                g.maybe_returned = Some(numbers.clone());
             }
-            // Unknown names belong to a function that never ran.
-            let _ = self
-                .environment
-                .borrow_mut()
-                .set(&name, Value::Missing(all));
+            if effects.complains && g.attempts > 0 {
+                g.maybe_complained
+                    .get_or_insert_with(BTreeSet::new)
+                    .extend(numbers);
+            }
         }
         if effects.returns {
-            self.control_flow = ControlFlow::Return(missing);
+            self.control_flow = ControlFlow::Return(Value::Missing(numbers.clone()));
         } else if effects.leaves_loop && self.in_loop_context {
             self.control_flow = ControlFlow::Break;
             if let Some(g) = &mut self.goes {
                 g.left_loop = Some(numbers.clone());
             }
         }
+    }
+
+    /// Mark what these statements could set as missing. `own` is as for `Effects`.
+    fn mark(&mut self, branches: &[&[Statement]], numbers: &BTreeSet<usize>, own: bool) -> Effects {
+        let mut effects = Effects::default();
+        for statements in branches {
+            effects.of_statements(statements, &self.functions, own);
+        }
+        let mut environment = self.environment.borrow_mut();
+        for name in &effects.declares {
+            environment.define(name.clone(), Value::Missing(numbers.clone()));
+        }
+        for name in &effects.assigns {
+            // It might not have been set, so what it already lacked still counts.
+            let before = environment.get(name).map(|v| v.missing());
+            let all = &before.unwrap_or_default() | numbers;
+            // Unknown names belong to a function that never ran.
+            let _ = environment.set(name, Value::Missing(all));
+        }
+        drop(environment);
+        effects
     }
 
     /// If a loop was left because of a missing value, how many turns it would
@@ -457,13 +506,17 @@ impl Interpreter {
 
         // Execute function body
         let mut result = Value::Unit;
-        for stmt in &func.body {
+        for (i, stmt) in func.body.iter().enumerate() {
             result = self.execute_statement(stmt)?;
 
             // Check for return
             if let ControlFlow::Return(val) = &self.control_flow {
                 result = val.clone();
                 self.control_flow = ControlFlow::None;
+                let maybe = self.goes.as_mut().and_then(|g| g.maybe_returned.take());
+                if let Some(numbers) = maybe {
+                    self.mark(&[&func.body[i..]], &numbers, false);
+                }
                 break;
             }
         }
@@ -491,10 +544,7 @@ impl Interpreter {
                     // The name was never introduced. Introduce it, as missing.
                     self.environment
                         .borrow_mut()
-                        .define(a.target.clone(), Value::Missing(numbers.clone()));
-                    if let Some(g) = &mut self.goes {
-                        g.unintroduced.insert(a.target.clone(), numbers.clone());
-                    }
+                        .define_unintroduced(&a.target, Value::Missing(numbers.clone()));
                 }
                 Ok(Value::Missing(numbers))
             }
@@ -516,7 +566,11 @@ impl Interpreter {
             Statement::Assignment(assignment) => {
                 let value = self.eval_expr(&assignment.value)?;
                 self.reach(&value, &assignment.span);
-                if self.is_unintroduced(&assignment.target) {
+                if self
+                    .environment
+                    .borrow()
+                    .is_unintroduced(&assignment.target)
+                {
                     return Err(RuntimeError::new(format!(
                         "Undefined variable: {}",
                         assignment.target
@@ -703,14 +757,20 @@ impl Interpreter {
                 let mut had_error = false;
                 let environment = Rc::clone(&self.environment);
                 let depth = self.goes.as_ref().map_or(0, |g| g.depth);
+                // An outer `attempt` keeps its own.
+                let outer = self.goes.as_mut().and_then(|g| g.maybe_complained.take());
+                let mut uncertain_from = None;
 
-                for stmt in &attempt.body {
+                for (i, stmt) in attempt.body.iter().enumerate() {
                     if let Some(g) = &mut self.goes {
                         g.attempts += 1;
                     }
                     let outcome = self.execute_statement(stmt);
                     if let Some(g) = &mut self.goes {
                         g.attempts -= 1;
+                        if g.maybe_complained.is_some() {
+                            uncertain_from.get_or_insert(i);
+                        }
                     }
                     match outcome {
                         Ok(val) => result = val,
@@ -727,8 +787,27 @@ impl Interpreter {
                         }
                     }
                     if !matches!(self.control_flow, ControlFlow::None) {
-                        return Ok(result);
+                        break;
                     }
+                }
+
+                let maybe = match &mut self.goes {
+                    Some(g) => std::mem::replace(&mut g.maybe_complained, outer),
+                    None => None,
+                };
+                if let (Some(numbers), Some(from)) = (maybe, uncertain_from) {
+                    self.mark(&[&attempt.body[from..]], &numbers, true);
+                    if let ControlFlow::Return(value) = &self.control_flow {
+                        let all = &value.missing() | &numbers;
+                        self.control_flow = ControlFlow::Return(Value::Missing(all));
+                        if let Some(g) = &mut self.goes {
+                            g.maybe_returned.get_or_insert(numbers.clone());
+                        }
+                    }
+                    return Ok(Value::Missing(numbers));
+                }
+                if !matches!(self.control_flow, ControlFlow::None) {
+                    return Ok(result);
                 }
 
                 if !had_error {
@@ -825,7 +904,7 @@ impl Interpreter {
                             Ok(_) => {}
                             Err(e) => {
                                 eprintln!("[worker {}] Error: {}", worker_name_clone, e.message);
-                                return;
+                                return Some(e.message);
                             }
                         }
                     }
@@ -833,10 +912,11 @@ impl Interpreter {
                     if verbose {
                         println!("[worker {}] Finished", worker_name_clone);
                     }
+                    None
                 });
 
                 if let Some(g) = &mut self.goes {
-                    g.workers.push(handle);
+                    g.workers.push((worker_name.clone(), handle));
                 }
 
                 // Return Unit - workers communicate via shared channels created in main scope
@@ -1506,6 +1586,7 @@ struct Effects {
     assigns: HashSet<String>,
     returns: bool,
     leaves_loop: bool,
+    complains: bool,
     seen: HashSet<String>,
     /// Inside a function they call: its own names, which hide the caller's.
     hidden: HashSet<String>,
@@ -1573,7 +1654,12 @@ impl Effects {
                 self.of_expr(&w.condition, functions);
                 self.of_loop(&w.body, functions, own);
             }
-            Statement::AttemptBlock(a) => self.of_statements(&a.body, functions, own),
+            Statement::AttemptBlock(a) => {
+                // It catches its own complaints.
+                let before = self.complains;
+                self.of_statements(&a.body, functions, own);
+                self.complains = before;
+            }
             Statement::ConsentBlock(c) => self.of_statements(&c.body, functions, own),
             Statement::Expression(e) => self.of_expr(e, functions),
             Statement::SendMessage(s) => self.of_expr(&s.message, functions),
@@ -1588,8 +1674,8 @@ impl Effects {
             Statement::WorkerSpawn(_)
             | Statement::ReceiveMessage(_)
             | Statement::AwaitWorker(_)
-            | Statement::CancelWorker(_)
-            | Statement::Complain(_) => {}
+            | Statement::CancelWorker(_) => {}
+            Statement::Complain(_) => self.complains = true,
         }
     }
 
