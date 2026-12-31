@@ -318,11 +318,11 @@ fn a_number_means_the_same_problem_in_a_worker() {
 fn a_missing_message_arrives_and_an_unsent_one_is_not_waited_for() {
     let ran = goes(
         "channel",
-        "to main() {\n    remember ch = makeChan();\n    chanSend(ch, 1 / 0);\n    print(chanRecv(ch));\n    when 2 / 0 > 0 { chanSend(ch, 1); }\n    print(chanRecv(ch));\n    print(\"done\");\n}\n",
+        "to main() {\n    remember ch = makeChan();\n    chanSend(ch, 1 / 0);\n    print(chanRecv(ch));\n    print(chanRecv(ch));\n    print(\"done\");\n}\n",
     );
     assert_eq!(ran.out.len(), 3, "{:?}", ran.out);
     assert!(ran.out[0].contains("[missing, see 1]"));
-    assert_eq!(ran.out[1..], ["[missing, see 3]", "done"]);
+    assert_eq!(ran.out[1..], ["[missing, see 2]", "done"]);
     assert!(ran.report.contains("Nothing arrived on this channel"));
 }
 
@@ -364,4 +364,40 @@ fn a_worker_that_does_not_finish_is_not_called_clean() {
     assert!(!ran.report.contains("nothing was missing"));
     assert!(ran.report.contains("Worker w had not finished"));
     assert!(ran.report.contains("Worker v stopped early: enough"));
+}
+
+#[test]
+fn a_channel_that_might_have_been_used_is_unknown() {
+    let ran = goes(
+        "maybe-received",
+        "to main() {\n    remember ch = makeChan();\n    chanSend(ch, 1);\n    chanSend(ch, 2);\n    print(chanRecv(ch));\n    when 1 / 0 > 0 { chanRecv(ch); }\n    print(chanRecv(ch));\n}\n",
+    );
+    assert_eq!(ran.out, ["Okay(1)", "[missing, see 1]"]);
+}
+
+#[test]
+fn a_loop_that_might_have_gone_on_also_ran_its_condition() {
+    let ran = goes(
+        "condition",
+        "to tick() {\n    n = n + 1;\n    give back n < 3;\n}\nto main() {\n    remember n = 0;\n    while tick() { when 1 / 0 > 0 { break; } }\n    print(n);\n}\n",
+    );
+    assert_eq!(ran.out, ["[missing, see 1]"]);
+}
+
+#[test]
+fn a_library_name_defined_again_still_lets_nothing_missing_through() {
+    let ran = goes(
+        "same-name",
+        "to equal(a, b) { give back false; }\nto toString(a) { give back a; }\nto main() {\n    remember x = 1 / 0;\n    print(equal(x, x));\n    print(len(toString(x)));\n}\n",
+    );
+    assert_eq!(ran.out, ["[missing, see 1]", "[missing, see 1]"]);
+}
+
+#[test]
+fn an_unreadable_function_value_does_not_end_the_function_around_it() {
+    let ran = goes(
+        "lambda",
+        "to main() {\n    remember y = 1;\n    remember f = |$x| { y = 2; give back 1; };\n    print(y);\n    print(f);\n}\n",
+    );
+    assert_eq!(ran.out, ["1", "[missing, see 1]"]);
 }

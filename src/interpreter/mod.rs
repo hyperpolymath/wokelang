@@ -168,6 +168,9 @@ struct AnythingGoes {
     maybe_returned: Option<BTreeSet<usize>>,
     /// The same for a skipped `complain` and the rest of its `attempt`.
     maybe_complained: Option<BTreeSet<usize>>,
+    /// The same for a skipped channel operation. Channels are shared under many
+    /// names, so from then on what any of them holds is unknown.
+    channels_unknown: Option<BTreeSet<usize>>,
     /// Each worker's name, and why it stopped early if it did.
     workers: Vec<(String, std::thread::JoinHandle<Option<String>>)>,
 }
@@ -341,18 +344,33 @@ impl Interpreter {
             let _ = environment.set(name, Value::Missing(all));
         }
         drop(environment);
+        if let (true, Some(g)) = (effects.channels, &mut self.goes) {
+            g.channels_unknown
+                .get_or_insert_with(BTreeSet::new)
+                .extend(numbers);
+        }
         effects
     }
 
     /// If a loop was left because of a missing value, how many turns it would
     /// have taken is unknown, so what its body sets is missing.
-    fn after_loop(&mut self, body: &[Statement]) {
+    /// The same goes for what its condition sets, by calling something.
+    fn after_loop(&mut self, condition: Option<&Spanned<Expr>>, body: &[Statement]) {
         let left = self.goes.as_mut().and_then(|g| g.left_loop.take());
         if let Some(numbers) = left {
             let in_loop = std::mem::replace(&mut self.in_loop_context, false);
-            self.skip(body, &numbers);
+            let condition = condition.map(|c| Statement::Expression(c.clone()));
+            self.skip_all(&[condition.as_slice(), body], &numbers);
             self.in_loop_context = in_loop;
         }
+    }
+
+    /// Whether a call reaches a function in the program. Built-in and library
+    /// functions come first, even when the program defines the same name.
+    fn is_the_persons_own(&self, name: &str) -> bool {
+        self.functions.contains_key(name)
+            && !self.stdlib.has(name)
+            && !matches!(name, "toString" | "Oops")
     }
 
     /// Receive a message, but do not wait for ever for one that a skipped
@@ -629,7 +647,7 @@ impl Interpreter {
                     if let Some(g) = &mut self.goes {
                         g.left_loop = Some(numbers.clone());
                     }
-                    self.after_loop(&loop_stmt.body);
+                    self.after_loop(None, &loop_stmt.body);
                     return Ok(count);
                 }
                 let iterations = match count {
@@ -654,7 +672,7 @@ impl Interpreter {
                         match self.control_flow {
                             ControlFlow::Break => {
                                 self.control_flow = ControlFlow::None;
-                                self.after_loop(&loop_stmt.body);
+                                self.after_loop(None, &loop_stmt.body);
                                 return Ok(result);
                             }
                             ControlFlow::Continue => {
@@ -690,7 +708,7 @@ impl Interpreter {
                             g.problems.reach(&numbers, while_loop.span.start);
                             g.left_loop = Some(numbers.clone());
                         }
-                        self.after_loop(&while_loop.body);
+                        self.after_loop(Some(&while_loop.condition), &while_loop.body);
                         self.in_loop_context = false;
                         return Ok(Value::Missing(numbers));
                     }
@@ -702,7 +720,7 @@ impl Interpreter {
                         if let Some(g) = &mut self.goes {
                             g.left_loop = Some(numbers.clone());
                         }
-                        self.after_loop(&while_loop.body);
+                        self.after_loop(Some(&while_loop.condition), &while_loop.body);
                         self.in_loop_context = false;
                         return Ok(condition);
                     }
@@ -715,7 +733,7 @@ impl Interpreter {
                         match self.control_flow {
                             ControlFlow::Break => {
                                 self.control_flow = ControlFlow::None;
-                                self.after_loop(&while_loop.body);
+                                self.after_loop(Some(&while_loop.condition), &while_loop.body);
                                 return Ok(result);
                             }
                             ControlFlow::Continue => {
@@ -1070,7 +1088,7 @@ impl Interpreter {
                     for arg in &arg_vals {
                         self.reach(arg, &expr.span);
                     }
-                } else if !self.functions.contains_key(func_name) {
+                } else if !self.is_the_persons_own(func_name) {
                     let sends = matches!(func_name.as_str(), "chanSend" | "std.chan.send");
                     // A message stays inside the program, so a missing one is
                     // sent on. Dropping it would leave the receiver waiting.
@@ -1081,6 +1099,11 @@ impl Interpreter {
                     if let Some(missing) = self.follows(&args) {
                         return Ok(missing);
                     }
+                }
+
+                let unknown = self.goes.as_ref().and_then(|g| g.channels_unknown.as_ref());
+                if let (Some(numbers), true) = (unknown, uses_channel(func_name)) {
+                    return Ok(Value::Missing(numbers.clone()));
                 }
 
                 // Check for built-in functions first
@@ -1579,6 +1602,20 @@ fn too_big(op: BinaryOp, left: &Value, right: &Value) -> bool {
     }
 }
 
+/// Whether this library function reads or changes a channel.
+fn uses_channel(name: &str) -> bool {
+    let rest = name
+        .strip_prefix("std.chan.")
+        .or_else(|| name.strip_prefix("chan"));
+    match rest {
+        Some(rest) => matches!(
+            rest.to_lowercase().as_str(),
+            "send" | "recv" | "tryrecv" | "recvtimeout" | "close" | "isclosed" | "len" | "select"
+        ),
+        None => false,
+    }
+}
+
 /// What a run of statements could change, worked out without running them.
 #[derive(Default)]
 struct Effects {
@@ -1587,6 +1624,7 @@ struct Effects {
     returns: bool,
     leaves_loop: bool,
     complains: bool,
+    channels: bool,
     seen: HashSet<String>,
     /// Inside a function they call: its own names, which hide the caller's.
     hidden: HashSet<String>,
@@ -1685,6 +1723,7 @@ impl Effects {
                 for arg in args {
                     self.of_expr(arg, functions);
                 }
+                self.channels |= uses_channel(name);
                 if self.seen.insert(name.clone()) {
                     if let Some(function) = functions.get(name) {
                         // Only its own names count, not those of a function
@@ -1697,6 +1736,8 @@ impl Effects {
                 }
             }
             Expr::CallExpr(callee, args) => {
+                // Which function this is cannot be told, so it might use one.
+                self.channels = true;
                 self.of_expr(callee, functions);
                 for arg in args {
                     self.of_expr(arg, functions);

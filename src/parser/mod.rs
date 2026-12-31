@@ -196,7 +196,26 @@ impl<'a> Parser<'a> {
             self.tokens[from].span.start..self.tokens[self.current.max(from + 1) - 1].span.end;
         let mut body = Vec::new();
         let skipped = &self.tokens[from..self.current];
+        let mut lambda_until = 0;
         for (i, token) in skipped.iter().enumerate() {
+            if i < lambda_until {
+                continue;
+            }
+            if i > 0 && token.value == Token::LBrace && skipped[i - 1].value == Token::Pipe {
+                // The body of a `|x| { ... }` is not run here, and works on
+                // copies when it is.
+                let mut depth = 0usize;
+                let end = skipped[i..].iter().position(|t| {
+                    match t.value {
+                        Token::LBrace => depth += 1,
+                        Token::RBrace => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                });
+                lambda_until = end.map_or(skipped.len(), |n| i + n);
+                continue;
+            }
             let next = skipped.get(i + 1).map(|t| &t.value);
             match (&token.value, next) {
                 (Token::Remember, Some(Token::Identifier(name))) => {
