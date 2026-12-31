@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
 use crate::ast::{LambdaBody, Parameter};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -229,6 +229,9 @@ pub enum Value {
         func_idx: usize,
         upvalues: Vec<Value>,
     },
+    /// A value that could not be worked out, with the numbers of the problems
+    /// it came from. Only an anything-goes run makes these.
+    Missing(BTreeSet<usize>),
 }
 
 impl Value {
@@ -247,6 +250,19 @@ impl Value {
             Value::Function(_) => true,
             Value::Channel(ch) => !ch.is_closed(),
             Value::VmClosure { .. } => true,
+            // Not an answer: the interpreter asks `missing` before this.
+            Value::Missing(_) => false,
+        }
+    }
+
+    /// The problems this value came from, looking inside lists and records too.
+    pub fn missing(&self) -> BTreeSet<usize> {
+        match self {
+            Value::Missing(numbers) => numbers.clone(),
+            Value::Array(items) => items.iter().flat_map(Value::missing).collect(),
+            Value::Record(fields) => fields.values().flat_map(Value::missing).collect(),
+            Value::Okay(inner) => inner.missing(),
+            _ => BTreeSet::new(),
         }
     }
 
@@ -312,6 +328,10 @@ impl fmt::Display for Value {
                 }
             }
             Value::VmClosure { func_idx, .. } => write!(f, "<vm-closure {}>", func_idx),
+            Value::Missing(numbers) => {
+                let numbers: Vec<String> = numbers.iter().map(|n| n.to_string()).collect();
+                write!(f, "[missing, see {}]", numbers.join(" and "))
+            }
         }
     }
 }

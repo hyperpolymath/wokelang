@@ -63,6 +63,23 @@ impl<'src> Lexer<'src> {
         ));
         Ok(tokens)
     }
+
+    /// Tokenise, leaving out any character that cannot be read. Returns the
+    /// tokens and where each unreadable character was.
+    pub fn tokenize_leniently(&self) -> (Vec<Spanned<Token>>, Vec<std::ops::Range<usize>>) {
+        let mut tokens = Vec::new();
+        let mut strays = Vec::new();
+        let mut lexer = Token::lexer(self.source);
+        while let Some(result) = lexer.next() {
+            match result {
+                Ok(token) => tokens.push(Spanned::new(token, lexer.span())),
+                Err(_) => strays.push(lexer.span()),
+            }
+        }
+        let end = self.source.len();
+        tokens.push(Spanned::new(Token::Eof, end..end));
+        (tokens, strays)
+    }
 }
 
 #[cfg(test)]

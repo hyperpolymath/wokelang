@@ -31,6 +31,9 @@ enum Commands {
     Run {
         /// Path to .woke file
         file: PathBuf,
+        /// Carry on past problems, then list them. Consent still applies.
+        #[arg(long)]
+        anything_goes: bool,
     },
     /// Start interactive REPL
     Repl,
@@ -84,7 +87,10 @@ fn main() -> Result<()> {
     // Handle shorthand: `woke file.woke` → `woke run file.woke`
     let command = match (cli.command, cli.file) {
         (Some(cmd), _) => cmd,
-        (None, Some(file)) => Commands::Run { file },
+        (None, Some(file)) => Commands::Run {
+            file,
+            anything_goes: false,
+        },
         (None, None) => {
             // No args - show help
             println!("WokeLang v0.1.0 - A human-centered, consent-driven programming language");
@@ -93,6 +99,7 @@ fn main() -> Result<()> {
             println!();
             println!("Commands:");
             println!("  run          Run a WokeLang program (tree-walking interpreter)");
+            println!("               Add --anything-goes to carry on past problems");
             println!("  repl         Start interactive REPL");
             println!("  compile      Compile to bytecode (.wbc file)");
             println!("  run-vm       Run bytecode via VM");
@@ -113,8 +120,15 @@ fn main() -> Result<()> {
             repl.run().expect("REPL error");
         }
 
-        Commands::Run { file } => {
-            run_program(&file)?;
+        Commands::Run {
+            file,
+            anything_goes,
+        } => {
+            if anything_goes {
+                run_anything_goes(&file)?;
+            } else {
+                run_program(&file)?;
+            }
         }
 
         Commands::Compile { file, output } => {
@@ -200,6 +214,22 @@ fn run_program(file: &PathBuf) -> Result<()> {
         eprintln!("{}", supportive_error_message("this run", &e.to_string()));
     }
 
+    Ok(())
+}
+
+/// Run as far as the program will go, then say what could not be done.
+fn run_anything_goes(file: &PathBuf) -> Result<()> {
+    use std::io::Read;
+    let mut source = String::new();
+    std::fs::File::open(file)
+        .expect("Failed to open file")
+        .take(10 * 1024 * 1024)
+        .read_to_string(&mut source)
+        .expect("Failed to read file");
+
+    eprintln!("Anything goes: I will carry on past problems and list them at the end.\n");
+    let outcome = wokelang::anything_goes::run(&source);
+    eprintln!("\n{}", wokelang::anything_goes::report(&source, &outcome));
     Ok(())
 }
 

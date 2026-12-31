@@ -5,6 +5,7 @@
 //! Converts a stream of tokens into an Abstract Syntax Tree (AST).
 //! Uses recursive descent parsing with Pratt parsing for expression precedence.
 
+use crate::anything_goes::{describe, Problems};
 use crate::ast::*;
 use crate::lexer::{Spanned as LexerSpanned, Token};
 use miette::{Diagnostic, SourceSpan};
@@ -41,6 +42,9 @@ pub struct Parser<'a> {
     /// where the `{` opens the match block, not a record (cf. how Rust
     /// disambiguates `if x { }` from a struct literal).
     no_struct_literal: bool,
+    /// Set when reading leniently: a statement that cannot be read becomes a gap
+    /// and is recorded here, instead of ending the parse.
+    problems: Option<Problems>,
 }
 
 /// Operator precedence levels (higher = tighter binding)
@@ -68,7 +72,157 @@ impl<'a> Parser<'a> {
             source,
             current: 0,
             no_struct_literal: false,
+            problems: None,
         }
+    }
+
+    /// Parse a complete program, leaving out what cannot be read. Each omission
+    /// is added to `problems`.
+    pub fn parse_leniently(&mut self, problems: &mut Problems) -> Program {
+        self.problems = Some(std::mem::take(problems));
+        let mut items = Vec::new();
+        while !self.is_at_end() {
+            let from = self.current;
+            match self.parse_top_level_item() {
+                Ok(item) => items.push(item),
+                Err(error) => {
+                    self.note(&error);
+                    self.no_struct_literal = false;
+                    self.current = self.current.max(from + 1);
+                    while !self.is_at_end() && !self.starts_an_item() {
+                        self.current += 1;
+                    }
+                }
+            }
+        }
+        *problems = self.problems.take().unwrap_or_default();
+        Program { items }
+    }
+
+    fn note(&mut self, error: &ParseError) -> usize {
+        let (what, span) = describe(error);
+        match &mut self.problems {
+            Some(problems) => problems.note(what, span),
+            None => 0,
+        }
+    }
+
+    /// Whether a new top-level item starts here. `to` and `use` also occur
+    /// inside statements, so they count only at the start of a line.
+    fn starts_an_item(&self) -> bool {
+        let starts = matches!(
+            self.peek(),
+            Token::To | Token::Worker | Token::Side | Token::Superpower | Token::Hash
+        ) || matches!(self.peek(), Token::Use | Token::Type | Token::Const);
+        let at = self.current_span().start;
+        let line = self.source[..at].rsplit('\n').next().unwrap_or("");
+        starts && line.trim().is_empty()
+    }
+
+    /// Step over a statement that cannot be read, and leave a gap for it.
+    ///
+    /// The gap is `when <missing> { ... }` holding an assignment for each name
+    /// the statement would have set. The interpreter does not run a branch it
+    /// cannot decide on, but it marks those names as missing.
+    fn gap(&mut self, from: usize, error: &ParseError) -> Statement {
+        let number = self.note(error);
+        self.no_struct_literal = false;
+        let failed_at = self.current;
+        self.current = from;
+        let mut depth = 0usize;
+        while !self.is_at_end() {
+            match self.peek() {
+                Token::LBrace => depth += 1,
+                Token::RBrace if depth == 0 => break,
+                Token::RBrace => {
+                    depth -= 1;
+                    if depth == 0
+                        && self.current >= failed_at
+                        && !matches!(self.peek_next(), Token::Otherwise)
+                    {
+                        self.current += 1;
+                        break;
+                    }
+                }
+                Token::Semicolon if depth == 0 && self.current >= failed_at => {
+                    self.current += 1;
+                    break;
+                }
+                // A forgotten `;`: the next line starts a new statement.
+                _ if depth == 0 && self.current > from && self.starts_a_statement() => break,
+                _ => {}
+            }
+            self.current += 1;
+        }
+
+        let missing =
+            |span: &Span| Spanned::new(Expr::Identifier(format!("?{number}")), span.clone());
+        let span =
+            self.tokens[from].span.start..self.tokens[self.current.max(from + 1) - 1].span.end;
+        let mut body = Vec::new();
+        let skipped = &self.tokens[from..self.current];
+        for (i, token) in skipped.iter().enumerate() {
+            let next = skipped.get(i + 1).map(|t| &t.value);
+            match (&token.value, next) {
+                (Token::Remember, Some(Token::Identifier(name))) => {
+                    body.push(Statement::VarDecl(VarDecl {
+                        name: name.clone(),
+                        value: missing(&span),
+                        unit: None,
+                        span: span.clone(),
+                    }));
+                }
+                (Token::Identifier(name), Some(Token::Equal))
+                    if i == 0 || !matches!(skipped[i - 1].value, Token::Remember) =>
+                {
+                    body.push(Statement::Assignment(Assignment {
+                        target: name.clone(),
+                        value: missing(&span),
+                        span: span.clone(),
+                    }));
+                }
+                (Token::Identifier(name), Some(Token::LParen)) => {
+                    // A call may set names too; the interpreter looks inside it.
+                    body.push(Statement::Expression(Spanned::new(
+                        Expr::Call(name.clone(), Vec::new()),
+                        span.clone(),
+                    )));
+                }
+                (Token::Give, Some(Token::Back)) => body.push(Statement::Return(ReturnStmt {
+                    value: missing(&span),
+                    span: span.clone(),
+                })),
+                (Token::Break, _) => body.push(Statement::Break(span.clone())),
+                (Token::Continue, _) => body.push(Statement::Continue(span.clone())),
+                _ => {}
+            }
+        }
+        Statement::Conditional(Conditional {
+            condition: missing(&span),
+            then_branch: body,
+            else_branch: None,
+            span,
+        })
+    }
+
+    /// Whether a statement keyword, or `name =`, stands at the start of a line.
+    fn starts_a_statement(&self) -> bool {
+        let starts = matches!(
+            self.peek(),
+            Token::Remember
+                | Token::Give
+                | Token::When
+                | Token::Repeat
+                | Token::While
+                | Token::Attempt
+                | Token::Only
+                | Token::Complain
+                | Token::Decide
+        ) || (matches!(self.peek(), Token::Identifier(_))
+            && matches!(self.peek_next(), Token::Equal | Token::LParen));
+        let at = self.current_span().start;
+        let line = self.source[..at].rsplit('\n').next().unwrap_or("");
+        starts && line.trim().is_empty()
     }
 
     /// Parse a complete program
@@ -608,6 +762,19 @@ impl<'a> Parser<'a> {
     // ====== Statement Parsing ======
 
     fn parse_statement(&mut self) -> Result<Statement, ParseError> {
+        if self.problems.is_none() {
+            return self.parse_statement_exactly();
+        }
+        let from = self.current;
+        match self.parse_statement_exactly() {
+            // No progress is possible at a `}` or the end: let the caller see it.
+            Err(error) if self.is_at_end() && from == self.current => Err(error),
+            Err(error) => Ok(self.gap(from, &error)),
+            ok => ok,
+        }
+    }
+
+    fn parse_statement_exactly(&mut self) -> Result<Statement, ParseError> {
         match self.peek() {
             Token::Remember => self.parse_var_decl(),
             Token::Give => self.parse_return(),
