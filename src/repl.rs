@@ -85,6 +85,7 @@ impl Repl {
                     crate::interpreter::Value::Float(f) => println!("{}", f),
                     crate::interpreter::Value::String(s) => println!("\"{}\"", s),
                     crate::interpreter::Value::Bool(b) => println!("{}", b),
+                    missing @ crate::interpreter::Value::Missing(_) => println!("{}", missing),
                     crate::interpreter::Value::VmClosure { func_idx, .. } => {
                         println!("<vm-closure {}>", func_idx)
                     }

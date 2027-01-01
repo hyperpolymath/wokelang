@@ -150,6 +150,9 @@ fn value_to_json_string(value: &Value) -> Result<String, StdlibError> {
         Value::VmClosure { .. } => Err(StdlibError::RuntimeError(
             "Cannot stringify closure to JSON".to_string(),
         )),
+        Value::Missing(_) => Err(StdlibError::RuntimeError(
+            "Cannot stringify a missing value to JSON".to_string(),
+        )),
     }
 }
 

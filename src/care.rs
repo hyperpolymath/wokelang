@@ -78,7 +78,7 @@ pub fn supportive_error_message(context: &str, detail: &str) -> String {
     )
 }
 
-fn error_hint(detail: &str) -> &'static str {
+pub(crate) fn error_hint(detail: &str) -> &'static str {
     let lower = detail.to_ascii_lowercase();
     if lower.contains("undefined variable") {
         "A gentle next step: check the spelling, or introduce the name first with `remember name = ...;`."
@@ -88,7 +88,10 @@ fn error_hint(detail: &str) -> &'static str {
         "A gentle next step: guard the divisor first, for example with `when divisor == 0 { ... } otherwise { ... }`, or use `attempt safely { ... } or reassure \"...\";`."
     } else if lower.contains("type") || lower.contains("measured in") {
         "A gentle next step: compare the two sides of the expression; if units are involved, make sure both sides use the same unit."
-    } else if lower.contains("expected") || lower.contains("parse") {
+    } else if lower.contains("expected")
+        || lower.contains("parse")
+        || lower.contains("out of place")
+    {
         "A gentle next step: look just before the highlighted place for a missing `;`, `}` or closing quote; WokeLang examples are a good pattern to copy."
     } else {
         "A gentle next step: try the smallest example that shows the problem, then change one line at a time."
