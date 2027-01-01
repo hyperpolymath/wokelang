@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: MPL-2.0
+// Four things are wrong here. An ordinary run stops at the first of them.
+// Try:  woke run --anything-goes examples/38_anything_goes.woke
+
+to average(total, count) {
+    give back total / count;
+}
+
+to main() {
+    print("Marks for the class");
+
+    remember total = 41 + 38 + 45;
+    print(total);
+
+    // 1. Nobody has been counted yet.
+    remember mean = average(total, 0);
+    print(mean);
+
+    // 2. This choice depends on the mean, so neither branch is taken.
+    remember grade = "none yet";
+    when mean > 40 { grade = "good"; } otherwise { grade = "keep going"; }
+    print(grade);
+
+    // 3. A line that cannot be read.
+    remember bonus = 5 + ;
+    print(bonus);
+
+    // 4. A name that was never introduced.
+    print(totla);
+
+    print("Thanks for coming");
+}

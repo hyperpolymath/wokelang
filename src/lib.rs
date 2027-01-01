@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
+pub mod anything_goes;
 pub mod ast;
 pub mod care;
 pub mod dap;

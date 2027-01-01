@@ -8,9 +8,13 @@ pub mod value;
 
 pub use value::{CapturedEnv, ChannelHandle, Closure, Value};
 
+use crate::anything_goes::{
+    Problems, SharedProblems, CHANNEL_WAIT_MS, DEPTH_LIMIT, TURNS_AFTER_A_PROBLEM,
+    TURNS_WITH_PROBLEMS,
+};
 use crate::ast::*;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -39,6 +43,10 @@ impl std::error::Error for RuntimeError {}
 pub struct Environment {
     bindings: HashMap<String, Value>,
     parent: Option<Rc<RefCell<Environment>>>,
+    /// Names assigned to here but never introduced (anything-goes runs only).
+    /// They stay missing: setting one again must not make a misspelling look
+    /// like a variable.
+    unintroduced: HashSet<String>,
 }
 
 impl Environment {
@@ -46,6 +54,7 @@ impl Environment {
         Self {
             bindings: HashMap::new(),
             parent: None,
+            unintroduced: HashSet::new(),
         }
     }
 
@@ -53,11 +62,29 @@ impl Environment {
         Self {
             bindings: HashMap::new(),
             parent: Some(parent),
+            unintroduced: HashSet::new(),
         }
     }
 
     pub fn define(&mut self, name: String, value: Value) {
+        self.unintroduced.remove(&name);
         self.bindings.insert(name, value);
+    }
+
+    /// Give a missing value to a name that was never introduced.
+    fn define_unintroduced(&mut self, name: &str, value: Value) {
+        self.define(name.to_string(), value);
+        self.unintroduced.insert(name.to_string());
+    }
+
+    fn is_unintroduced(&self, name: &str) -> bool {
+        if self.bindings.contains_key(name) {
+            return self.unintroduced.contains(name);
+        }
+        match &self.parent {
+            Some(parent) => parent.borrow().is_unintroduced(name),
+            None => false,
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<Value> {
@@ -120,6 +147,34 @@ impl Default for PragmaSettings {
     }
 }
 
+/// State for an anything-goes run (see `crate::anything_goes`).
+#[derive(Debug, Default)]
+struct AnythingGoes {
+    /// Shared with the workers, so that a number means one problem everywhere.
+    problems: SharedProblems,
+    /// Above zero inside `attempt safely`, where the program handles its own
+    /// problems and they must reach it.
+    attempts: usize,
+    /// Set by `complain`, and by calls nested too deep: stop, do not carry on.
+    stopping: bool,
+    depth: usize,
+    /// A loop left because of a missing value: its problems.
+    left_loop: Option<BTreeSet<usize>>,
+    /// How often a problem has come up, and the number of the latest one.
+    met: usize,
+    latest: usize,
+    /// A skipped branch would have returned: whether the rest of the function
+    /// should have run is unknown.
+    maybe_returned: Option<BTreeSet<usize>>,
+    /// The same for a skipped `complain` and the rest of its `attempt`.
+    maybe_complained: Option<BTreeSet<usize>>,
+    /// The same for a skipped channel operation. Channels are shared under many
+    /// names, so from then on what any of them holds is unknown.
+    channels_unknown: Option<BTreeSet<usize>>,
+    /// Each worker's name, and why it stopped early if it did.
+    workers: Vec<(String, std::thread::JoinHandle<Option<String>>)>,
+}
+
 /// The interpreter
 pub struct Interpreter {
     environment: Rc<RefCell<Environment>>,
@@ -131,6 +186,8 @@ pub struct Interpreter {
     care_notices: Vec<crate::care::CareNotice>,
     worker_defs: HashMap<String, Vec<Statement>>,
     stdlib: crate::stdlib::StdlibRegistry,
+    /// Set for an anything-goes run; `None` for an ordinary one.
+    goes: Option<AnythingGoes>,
 }
 
 impl Interpreter {
@@ -145,6 +202,207 @@ impl Interpreter {
             care_notices: Vec::new(),
             worker_defs: HashMap::new(),
             stdlib: crate::stdlib::StdlibRegistry::new(),
+            goes: None,
+        }
+    }
+
+    /// An interpreter that carries on past problems. Permissions are refused
+    /// rather than asked for, whatever the program's pragmas say.
+    pub fn anything_goes(problems: Problems) -> Self {
+        Self::anything_goes_sharing(SharedProblems::new(problems))
+    }
+
+    fn anything_goes_sharing(problems: SharedProblems) -> Self {
+        let mut interpreter = Self::new();
+        interpreter.capabilities.set_interactive(false);
+        interpreter.capabilities.set_default_consent(false);
+        interpreter.goes = Some(AnythingGoes {
+            problems,
+            ..AnythingGoes::default()
+        });
+        interpreter
+    }
+
+    /// Take the problems found by an anything-goes run.
+    pub fn take_problems(&mut self) -> Problems {
+        self.goes
+            .as_ref()
+            .map(|g| g.problems.so_far())
+            .unwrap_or_default()
+    }
+
+    /// Whether to turn this failure into a missing value and carry on.
+    fn carries_on(&self) -> bool {
+        matches!(&self.goes, Some(g) if g.attempts == 0 && !g.stopping)
+    }
+
+    fn note(&mut self, what: String, span: &Span) -> BTreeSet<usize> {
+        match &mut self.goes {
+            Some(g) => {
+                let number = g.problems.note(what, span.clone());
+                g.met += 1;
+                g.latest = number;
+                BTreeSet::from([number])
+            }
+            None => BTreeSet::new(),
+        }
+    }
+
+    /// Give workers a moment to finish, so that their problems are seen. Says
+    /// which of them did not finish, or stopped early.
+    pub fn wait_for_workers(&mut self, at_most: std::time::Duration) -> Vec<String> {
+        let started = std::time::Instant::now();
+        let workers = match &mut self.goes {
+            Some(g) => std::mem::take(&mut g.workers),
+            None => Vec::new(),
+        };
+        while workers.iter().any(|(_, w)| !w.is_finished()) && started.elapsed() < at_most {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let mut notes = Vec::new();
+        for (name, worker) in workers {
+            if !worker.is_finished() {
+                notes.push(format!(
+                    "Worker {name} had not finished, and I stopped waiting for it. It may have had problems that are not listed"
+                ));
+                continue;
+            }
+            match worker.join() {
+                Ok(None) => {}
+                Ok(Some(why)) => notes.push(format!("Worker {name} stopped early: {why}")),
+                Err(_) => notes.push(format!(
+                    "WokeLang itself went wrong in worker {name}. That is our bug, not yours"
+                )),
+            }
+        }
+        notes
+    }
+
+    fn problems_met(&self) -> usize {
+        self.goes.as_ref().map_or(0, |g| g.met)
+    }
+
+    /// Record that a value's problems reached the statement at `span`.
+    fn reach(&mut self, value: &Value, span: &Span) {
+        if let Some(g) = &mut self.goes {
+            g.problems.reach(&value.missing(), span.start);
+        }
+    }
+
+    /// The missing value that follows from these operands, if any is missing.
+    fn follows(&self, operands: &[&Value]) -> Option<Value> {
+        self.goes.as_ref()?;
+        let numbers: BTreeSet<usize> = operands.iter().flat_map(|v| v.missing()).collect();
+        (!numbers.is_empty()).then_some(Value::Missing(numbers))
+    }
+
+    /// Statements were not run because of `numbers`: mark everything they could
+    /// have changed as missing, so that no stale value looks sound.
+    fn skip(&mut self, statements: &[Statement], numbers: &BTreeSet<usize>) {
+        self.skip_all(&[statements], numbers);
+    }
+
+    /// The same for branches of which any one might have run. They are looked at
+    /// together: that one of them returns says nothing about the others.
+    fn skip_all(&mut self, branches: &[&[Statement]], numbers: &BTreeSet<usize>) {
+        let effects = self.mark(branches, numbers, true);
+        if let Some(g) = &mut self.goes {
+            if effects.returns {
+                g.maybe_returned = Some(numbers.clone());
+            }
+            if effects.complains && g.attempts > 0 {
+                g.maybe_complained
+                    .get_or_insert_with(BTreeSet::new)
+                    .extend(numbers);
+            }
+        }
+        if effects.returns {
+            self.control_flow = ControlFlow::Return(Value::Missing(numbers.clone()));
+        } else if effects.leaves_loop && self.in_loop_context {
+            self.control_flow = ControlFlow::Break;
+            if let Some(g) = &mut self.goes {
+                g.left_loop = Some(numbers.clone());
+            }
+        }
+    }
+
+    /// Mark what these statements could set as missing. `own` is as for `Effects`.
+    fn mark(&mut self, branches: &[&[Statement]], numbers: &BTreeSet<usize>, own: bool) -> Effects {
+        let mut effects = Effects::default();
+        for statements in branches {
+            effects.of_statements(statements, &self.functions, own);
+        }
+        let mut environment = self.environment.borrow_mut();
+        for name in &effects.declares {
+            environment.define(name.clone(), Value::Missing(numbers.clone()));
+        }
+        for name in &effects.assigns {
+            // It might not have been set, so what it already lacked still counts.
+            let before = environment.get(name).map(|v| v.missing());
+            let all = &before.unwrap_or_default() | numbers;
+            // Unknown names belong to a function that never ran.
+            let _ = environment.set(name, Value::Missing(all));
+        }
+        drop(environment);
+        if let (true, Some(g)) = (effects.channels, &mut self.goes) {
+            g.channels_unknown
+                .get_or_insert_with(BTreeSet::new)
+                .extend(numbers);
+        }
+        effects
+    }
+
+    /// If a loop was left because of a missing value, how many turns it would
+    /// have taken is unknown, so what its body sets is missing.
+    /// The same goes for what its condition sets, by calling something.
+    fn after_loop(&mut self, condition: Option<&Spanned<Expr>>, body: &[Statement]) {
+        let left = self.goes.as_mut().and_then(|g| g.left_loop.take());
+        if let Some(numbers) = left {
+            let in_loop = std::mem::replace(&mut self.in_loop_context, false);
+            let condition = condition.map(|c| Statement::Expression(c.clone()));
+            self.skip_all(&[condition.as_slice(), body], &numbers);
+            self.in_loop_context = in_loop;
+        }
+    }
+
+    /// Whether a call reaches a function in the program. Built-in and library
+    /// functions come first, even when the program defines the same name.
+    fn is_the_persons_own(&self, name: &str) -> bool {
+        self.functions.contains_key(name)
+            && !self.stdlib.has(name)
+            && !matches!(name, "toString" | "Oops")
+    }
+
+    /// Receive a message, but do not wait for ever for one that a skipped
+    /// statement would have sent.
+    fn receive_or_give_up(&mut self, mut args: Vec<Value>) -> Result<Value, RuntimeError> {
+        if args.len() == 1 {
+            args.push(Value::Int(CHANNEL_WAIT_MS));
+        }
+        match crate::stdlib::chan::recv_timeout(&args, &mut self.capabilities) {
+            Ok(Value::Oops(why)) if why == "timeout" => Err(RuntimeError::new(
+                "Nothing arrived on this channel, so I stopped waiting".to_string(),
+            )),
+            other => other.map_err(|e| RuntimeError::new(format!("Stdlib error: {e}"))),
+        }
+    }
+
+    fn enter_call(&mut self, name: &str) -> Result<(), RuntimeError> {
+        if let Some(g) = &mut self.goes {
+            g.depth += 1;
+            if g.depth > DEPTH_LIMIT {
+                g.stopping = true;
+                return Err(RuntimeError::new(format!(
+                    "{name} called itself, directly or through others, more than {DEPTH_LIMIT} times"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn leave_call(&mut self) {
+        if let Some(g) = &mut self.goes {
+            g.depth = g.depth.saturating_sub(1);
         }
     }
 
@@ -167,7 +425,8 @@ impl Interpreter {
                     // Update pragma settings
                     match pragma.directive {
                         crate::ast::PragmaDirective::Care => {
-                            self.pragmas.care = pragma.enabled;
+                            // An anything-goes run never grants by default.
+                            self.pragmas.care = pragma.enabled || self.goes.is_some();
                             if self.pragmas.verbose {
                                 println!(
                                     "[pragma] consent checking: {}",
@@ -214,12 +473,27 @@ impl Interpreter {
         if let Some(main_func) = self.functions.get("main").cloned() {
             self.execute_function(&main_func, vec![])
         } else {
+            if self.goes.is_some() {
+                let what = "There is no `to main() { ... }`, so there was nothing to start";
+                self.note(what.to_string(), &(0..0));
+            }
             Ok(Value::Unit)
         }
     }
 
     /// Execute a function
     fn execute_function(
+        &mut self,
+        func: &FunctionDef,
+        args: Vec<Value>,
+    ) -> Result<Value, RuntimeError> {
+        self.enter_call(&func.name)?;
+        let result = self.execute_function_body(func, args);
+        self.leave_call();
+        result
+    }
+
+    fn execute_function_body(
         &mut self,
         func: &FunctionDef,
         args: Vec<Value>,
@@ -250,13 +524,17 @@ impl Interpreter {
 
         // Execute function body
         let mut result = Value::Unit;
-        for stmt in &func.body {
+        for (i, stmt) in func.body.iter().enumerate() {
             result = self.execute_statement(stmt)?;
 
             // Check for return
             if let ControlFlow::Return(val) = &self.control_flow {
                 result = val.clone();
                 self.control_flow = ControlFlow::None;
+                let maybe = self.goes.as_mut().and_then(|g| g.maybe_returned.take());
+                if let Some(numbers) = maybe {
+                    self.mark(&[&func.body[i..]], &numbers, false);
+                }
                 break;
             }
         }
@@ -269,9 +547,34 @@ impl Interpreter {
 
     /// Execute a statement
     fn execute_statement(&mut self, stmt: &Statement) -> Result<Value, RuntimeError> {
+        if self.goes.is_none() {
+            return self.execute_statement_exactly(stmt);
+        }
+        let environment = Rc::clone(&self.environment);
+        match self.execute_statement_exactly(stmt) {
+            Err(error) if self.carries_on() => {
+                self.environment = environment;
+                let numbers = self.note(error.message, &stmt.span());
+                if !matches!(stmt, Statement::Break(_) | Statement::Continue(_)) {
+                    self.skip(std::slice::from_ref(stmt), &numbers);
+                }
+                if let Statement::Assignment(a) = stmt {
+                    // The name was never introduced. Introduce it, as missing.
+                    self.environment
+                        .borrow_mut()
+                        .define_unintroduced(&a.target, Value::Missing(numbers.clone()));
+                }
+                Ok(Value::Missing(numbers))
+            }
+            other => other,
+        }
+    }
+
+    fn execute_statement_exactly(&mut self, stmt: &Statement) -> Result<Value, RuntimeError> {
         match stmt {
             Statement::VarDecl(var_decl) => {
                 let value = self.eval_expr(&var_decl.value)?;
+                self.reach(&value, &var_decl.span);
                 self.environment
                     .borrow_mut()
                     .define(var_decl.name.clone(), value);
@@ -280,6 +583,17 @@ impl Interpreter {
 
             Statement::Assignment(assignment) => {
                 let value = self.eval_expr(&assignment.value)?;
+                self.reach(&value, &assignment.span);
+                if self
+                    .environment
+                    .borrow()
+                    .is_unintroduced(&assignment.target)
+                {
+                    return Err(RuntimeError::new(format!(
+                        "Undefined variable: {}",
+                        assignment.target
+                    )));
+                }
                 self.environment
                     .borrow_mut()
                     .set(&assignment.target, value)?;
@@ -288,12 +602,20 @@ impl Interpreter {
 
             Statement::Return(return_stmt) => {
                 let value = self.eval_expr(&return_stmt.value)?;
+                self.reach(&value, &return_stmt.span);
                 self.control_flow = ControlFlow::Return(value.clone());
                 Ok(value)
             }
 
             Statement::Conditional(conditional) => {
                 let condition = self.eval_expr(&conditional.condition)?;
+                if let Value::Missing(numbers) = &condition {
+                    // Neither branch: choosing one would be a guess.
+                    self.reach(&condition, &conditional.span);
+                    let otherwise = conditional.else_branch.as_deref().unwrap_or(&[]);
+                    self.skip_all(&[&conditional.then_branch, otherwise], numbers);
+                    return Ok(condition);
+                }
 
                 if condition.is_truthy() {
                     let mut result = Value::Unit;
@@ -320,6 +642,14 @@ impl Interpreter {
 
             Statement::Loop(loop_stmt) => {
                 let count = self.eval_expr(&loop_stmt.count)?;
+                if let Value::Missing(numbers) = &count {
+                    self.reach(&count, &loop_stmt.span);
+                    if let Some(g) = &mut self.goes {
+                        g.left_loop = Some(numbers.clone());
+                    }
+                    self.after_loop(None, &loop_stmt.body);
+                    return Ok(count);
+                }
                 let iterations = match count {
                     Value::Int(n) if n >= 0 => n as usize,
                     Value::Int(n) => {
@@ -342,6 +672,7 @@ impl Interpreter {
                         match self.control_flow {
                             ControlFlow::Break => {
                                 self.control_flow = ControlFlow::None;
+                                self.after_loop(None, &loop_stmt.body);
                                 return Ok(result);
                             }
                             ControlFlow::Continue => {
@@ -360,8 +691,39 @@ impl Interpreter {
             Statement::While(while_loop) => {
                 let mut result = Value::Unit;
                 self.in_loop_context = true;
+                let mut turns = 0usize;
+                let at_start = self.problems_met();
+                let mut met = at_start;
                 loop {
+                    // Carrying on past a problem can turn a loop that would have
+                    // failed into one that never ends. If it is still meeting
+                    // problems after this many turns, leave it. If it met one
+                    // earlier (a misspelt `break`, say), allow it many more.
+                    let now = self.problems_met();
+                    if (turns >= TURNS_WITH_PROBLEMS && now > met)
+                        || (turns >= TURNS_AFTER_A_PROBLEM && now > at_start)
+                    {
+                        let numbers = BTreeSet::from([self.goes.as_ref().map_or(1, |g| g.latest)]);
+                        if let Some(g) = &mut self.goes {
+                            g.problems.reach(&numbers, while_loop.span.start);
+                            g.left_loop = Some(numbers.clone());
+                        }
+                        self.after_loop(Some(&while_loop.condition), &while_loop.body);
+                        self.in_loop_context = false;
+                        return Ok(Value::Missing(numbers));
+                    }
+                    met = self.problems_met();
+                    turns += 1;
                     let condition = self.eval_expr(&while_loop.condition)?;
+                    if let Value::Missing(numbers) = &condition {
+                        self.reach(&condition, &while_loop.span);
+                        if let Some(g) = &mut self.goes {
+                            g.left_loop = Some(numbers.clone());
+                        }
+                        self.after_loop(Some(&while_loop.condition), &while_loop.body);
+                        self.in_loop_context = false;
+                        return Ok(condition);
+                    }
                     if !condition.is_truthy() {
                         break;
                     }
@@ -371,6 +733,7 @@ impl Interpreter {
                         match self.control_flow {
                             ControlFlow::Break => {
                                 self.control_flow = ControlFlow::None;
+                                self.after_loop(Some(&while_loop.condition), &while_loop.body);
                                 return Ok(result);
                             }
                             ControlFlow::Continue => {
@@ -410,20 +773,59 @@ impl Interpreter {
                 // Execute attempt block, catching errors
                 let mut result = Value::Unit;
                 let mut had_error = false;
+                let environment = Rc::clone(&self.environment);
+                let depth = self.goes.as_ref().map_or(0, |g| g.depth);
+                // An outer `attempt` keeps its own.
+                let outer = self.goes.as_mut().and_then(|g| g.maybe_complained.take());
+                let mut uncertain_from = None;
 
-                for stmt in &attempt.body {
-                    match self.execute_statement(stmt) {
+                for (i, stmt) in attempt.body.iter().enumerate() {
+                    if let Some(g) = &mut self.goes {
+                        g.attempts += 1;
+                    }
+                    let outcome = self.execute_statement(stmt);
+                    if let Some(g) = &mut self.goes {
+                        g.attempts -= 1;
+                        if g.maybe_complained.is_some() {
+                            uncertain_from.get_or_insert(i);
+                        }
+                    }
+                    match outcome {
                         Ok(val) => result = val,
                         Err(_err) => {
                             had_error = true;
+                            if let Some(g) = &mut self.goes {
+                                g.stopping = false;
+                                g.depth = depth;
+                                self.environment = Rc::clone(&environment);
+                            }
                             // Use reassurance message
                             result = Value::Oops(attempt.reassurance.clone());
                             break;
                         }
                     }
                     if !matches!(self.control_flow, ControlFlow::None) {
-                        return Ok(result);
+                        break;
                     }
+                }
+
+                let maybe = match &mut self.goes {
+                    Some(g) => std::mem::replace(&mut g.maybe_complained, outer),
+                    None => None,
+                };
+                if let (Some(numbers), Some(from)) = (maybe, uncertain_from) {
+                    self.mark(&[&attempt.body[from..]], &numbers, true);
+                    if let ControlFlow::Return(value) = &self.control_flow {
+                        let all = &value.missing() | &numbers;
+                        self.control_flow = ControlFlow::Return(Value::Missing(all));
+                        if let Some(g) = &mut self.goes {
+                            g.maybe_returned.get_or_insert(numbers.clone());
+                        }
+                    }
+                    return Ok(Value::Missing(numbers));
+                }
+                if !matches!(self.control_flow, ControlFlow::None) {
+                    return Ok(result);
                 }
 
                 if !had_error {
@@ -497,13 +899,17 @@ impl Interpreter {
 
                 let worker_name_clone = worker_name.clone();
                 let verbose = self.pragmas.verbose;
+                let problems = self.goes.as_ref().map(|g| g.problems.clone());
 
                 // Workers execute in background threads
                 // For message passing, users should create channels in the main scope
                 // and pass them to workers as needed (channels are designed for this)
-                std::thread::spawn(move || {
+                let handle = std::thread::spawn(move || {
                     // Create new interpreter for this worker
-                    let mut worker_interp = Interpreter::new();
+                    let mut worker_interp = match problems {
+                        Some(problems) => Interpreter::anything_goes_sharing(problems),
+                        None => Interpreter::new(),
+                    };
                     worker_interp.pragmas.verbose = verbose;
 
                     if verbose {
@@ -516,7 +922,7 @@ impl Interpreter {
                             Ok(_) => {}
                             Err(e) => {
                                 eprintln!("[worker {}] Error: {}", worker_name_clone, e.message);
-                                return;
+                                return Some(e.message);
                             }
                         }
                     }
@@ -524,7 +930,12 @@ impl Interpreter {
                     if verbose {
                         println!("[worker {}] Finished", worker_name_clone);
                     }
+                    None
                 });
+
+                if let Some(g) = &mut self.goes {
+                    g.workers.push((worker_name.clone(), handle));
+                }
 
                 // Return Unit - workers communicate via shared channels created in main scope
                 Ok(Value::Unit)
@@ -554,9 +965,15 @@ impl Interpreter {
                 cancel.worker_name
             ))),
 
-            Statement::Complain(complain) => Err(RuntimeError {
-                message: complain.message.clone(),
-            }),
+            Statement::Complain(complain) => {
+                // The author chose to stop here, so even an anything-goes run does.
+                if let Some(g) = &mut self.goes {
+                    g.stopping = true;
+                }
+                Err(RuntimeError {
+                    message: complain.message.clone(),
+                })
+            }
 
             Statement::EmoteAnnotated(emote) => {
                 // Execute the underlying statement, ignoring the emote annotation
@@ -565,6 +982,13 @@ impl Interpreter {
 
             Statement::Decide(decide) => {
                 let value = self.eval_expr(&decide.scrutinee)?;
+                if let Some(Value::Missing(numbers)) = self.follows(&[&value]) {
+                    self.reach(&value, &decide.span);
+                    let arms: Vec<&[Statement]> =
+                        decide.arms.iter().map(|arm| arm.body.as_slice()).collect();
+                    self.skip_all(&arms, &numbers);
+                    return Ok(Value::Missing(numbers));
+                }
 
                 // Try each pattern
                 for arm in &decide.arms {
@@ -589,10 +1013,33 @@ impl Interpreter {
 
     /// Evaluate an expression
     fn eval_expr(&mut self, expr: &Spanned<Expr>) -> Result<Value, RuntimeError> {
+        if self.goes.is_none() {
+            return self.eval_expr_exactly(expr);
+        }
+        let environment = Rc::clone(&self.environment);
+        match self.eval_expr_exactly(expr) {
+            Err(error) if self.carries_on() => {
+                self.environment = environment;
+                Ok(Value::Missing(self.note(error.message, &expr.span)))
+            }
+            other => other,
+        }
+    }
+
+    fn eval_expr_exactly(&mut self, expr: &Spanned<Expr>) -> Result<Value, RuntimeError> {
         match &expr.node {
             Expr::Literal(lit) => Ok(self.eval_literal(lit)),
 
             Expr::Identifier(name) => {
+                // The parser's mark for something it could not read. No name
+                // that a person can write starts with `?`.
+                if let Some(number) = name.strip_prefix('?').and_then(|n| n.parse().ok()) {
+                    if let Some(g) = &mut self.goes {
+                        g.met += 1;
+                        g.latest = number;
+                    }
+                    return Ok(Value::Missing(BTreeSet::from([number])));
+                }
                 self.environment
                     .borrow()
                     .get(name)
@@ -604,11 +1051,28 @@ impl Interpreter {
             Expr::Binary(op, left, right) => {
                 let left_val = self.eval_expr(left)?;
                 let right_val = self.eval_expr(right)?;
+                if let Some(missing) = self.follows(&[&left_val, &right_val]) {
+                    return Ok(missing);
+                }
+                if self.goes.is_some() && too_big(*op, &left_val, &right_val) {
+                    return Err(RuntimeError::new(format!(
+                        "{left_val} and {right_val} give a number too big to hold"
+                    )));
+                }
                 self.eval_binary_op(*op, left_val, right_val)
             }
 
             Expr::Unary(op, operand) => {
                 let val = self.eval_expr(operand)?;
+                if let Some(missing) = self.follows(&[&val]) {
+                    return Ok(missing);
+                }
+                if self.goes.is_some() && matches!((op, &val), (UnaryOp::Neg, Value::Int(i64::MIN)))
+                {
+                    return Err(RuntimeError::new(
+                        "That number is too big to hold".to_string(),
+                    ));
+                }
                 self.eval_unary_op(*op, val)
             }
 
@@ -616,6 +1080,31 @@ impl Interpreter {
                 let arg_vals: Result<Vec<_>, _> =
                     args.iter().map(|arg| self.eval_expr(arg)).collect();
                 let arg_vals = arg_vals?;
+
+                // The library never sees a missing value: it could write one to
+                // a file. Functions the person wrote do, and it flows through.
+                let shows = matches!(func_name.as_str(), "print" | "printInline" | "Okay");
+                if shows {
+                    for arg in &arg_vals {
+                        self.reach(arg, &expr.span);
+                    }
+                } else if !self.is_the_persons_own(func_name) {
+                    let sends = matches!(func_name.as_str(), "chanSend" | "std.chan.send");
+                    // A message stays inside the program, so a missing one is
+                    // sent on. Dropping it would leave the receiver waiting.
+                    let args: Vec<&Value> = arg_vals
+                        .iter()
+                        .take(if sends { 1 } else { arg_vals.len() })
+                        .collect();
+                    if let Some(missing) = self.follows(&args) {
+                        return Ok(missing);
+                    }
+                }
+
+                let unknown = self.goes.as_ref().and_then(|g| g.channels_unknown.as_ref());
+                if let (Some(numbers), true) = (unknown, uses_channel(func_name)) {
+                    return Ok(Value::Missing(numbers.clone()));
+                }
 
                 // Check for built-in functions first
                 match func_name.as_str() {
@@ -677,6 +1166,11 @@ impl Interpreter {
                     _ => {}
                 }
 
+                let receives = matches!(func_name.as_str(), "chanRecv" | "std.chan.recv");
+                if self.goes.is_some() && receives {
+                    return self.receive_or_give_up(arg_vals);
+                }
+
                 // Check stdlib functions
                 if self.stdlib.has(func_name) {
                     return self
@@ -704,6 +1198,7 @@ impl Interpreter {
                 let arg_vals = arg_vals?;
 
                 match func_val {
+                    Value::Missing(numbers) => Ok(Value::Missing(numbers)),
                     Value::Function(closure) => self.execute_closure(&closure, arg_vals),
                     _ => Err(RuntimeError {
                         message: format!("Cannot call non-function value: {:?}", func_val),
@@ -721,6 +1216,8 @@ impl Interpreter {
                 let index_val = self.eval_expr(index)?;
 
                 match (array_val, index_val) {
+                    (Value::Missing(a), Value::Missing(b)) => Ok(Value::Missing(&a | &b)),
+                    (Value::Missing(a), _) | (_, Value::Missing(a)) => Ok(Value::Missing(a)),
                     (Value::Array(arr), Value::Int(idx)) => {
                         if idx < 0 || idx as usize >= arr.len() {
                             Err(RuntimeError {
@@ -762,6 +1259,7 @@ impl Interpreter {
             Expr::Oops(val) => {
                 let inner = self.eval_expr(val)?;
                 match inner {
+                    Value::Missing(numbers) => Ok(Value::Missing(numbers)),
                     Value::String(s) => Ok(Value::Oops(s)),
                     _ => Err(RuntimeError {
                         message: "Oops requires a string message".to_string(),
@@ -772,6 +1270,7 @@ impl Interpreter {
             Expr::Unwrap(val) => {
                 let inner = self.eval_expr(val)?;
                 match inner {
+                    Value::Missing(numbers) => Ok(Value::Missing(numbers)),
                     Value::Okay(v) => Ok(*v),
                     Value::Oops(msg) => Err(RuntimeError { message: msg }),
                     _ => Err(RuntimeError {
@@ -784,6 +1283,7 @@ impl Interpreter {
                 let record_val = self.eval_expr(record_expr)?;
 
                 match record_val {
+                    Value::Missing(numbers) => Ok(Value::Missing(numbers)),
                     Value::Record(fields) => {
                         fields.get(field_name).cloned().ok_or_else(|| RuntimeError {
                             message: format!("Record has no field: {}", field_name),
@@ -823,7 +1323,7 @@ impl Interpreter {
                 // TODO: Implement proper unit tracking
                 let val = self.eval_expr(value)?;
                 match val {
-                    Value::Int(_) | Value::Float(_) => Ok(val),
+                    Value::Int(_) | Value::Float(_) | Value::Missing(_) => Ok(val),
                     _ => Err(RuntimeError {
                         message: format!("Cannot apply unit '{}' to non-numeric value", unit),
                     }),
@@ -840,6 +1340,17 @@ impl Interpreter {
 
     /// Execute a closure
     fn execute_closure(
+        &mut self,
+        closure: &Closure,
+        args: Vec<Value>,
+    ) -> Result<Value, RuntimeError> {
+        self.enter_call("This function")?;
+        let result = self.execute_closure_body(closure, args);
+        self.leave_call();
+        result
+    }
+
+    fn execute_closure_body(
         &mut self,
         closure: &Closure,
         args: Vec<Value>,
@@ -1071,6 +1582,192 @@ impl Interpreter {
             Value::Oops(msg) => format!("Oops({})", msg),
             Value::Channel(_) => "<channel>".to_string(),
             Value::VmClosure { .. } => "<vm-closure>".to_string(),
+            Value::Missing(_) => value.to_string(),
+        }
+    }
+}
+
+/// Whether whole-number arithmetic would not fit. An ordinary build panics or
+/// wraps round here; an anything-goes run must do neither.
+fn too_big(op: BinaryOp, left: &Value, right: &Value) -> bool {
+    let (Value::Int(a), Value::Int(b)) = (left, right) else {
+        return false;
+    };
+    match op {
+        BinaryOp::Add => a.checked_add(*b).is_none(),
+        BinaryOp::Sub => a.checked_sub(*b).is_none(),
+        BinaryOp::Mul => a.checked_mul(*b).is_none(),
+        BinaryOp::Div | BinaryOp::Mod => *a == i64::MIN && *b == -1,
+        _ => false,
+    }
+}
+
+/// Whether this library function reads or changes a channel.
+fn uses_channel(name: &str) -> bool {
+    let rest = name
+        .strip_prefix("std.chan.")
+        .or_else(|| name.strip_prefix("chan"));
+    match rest {
+        Some(rest) => matches!(
+            rest.to_lowercase().as_str(),
+            "send" | "recv" | "tryrecv" | "recvtimeout" | "close" | "isclosed" | "len" | "select"
+        ),
+        None => false,
+    }
+}
+
+/// What a run of statements could change, worked out without running them.
+#[derive(Default)]
+struct Effects {
+    declares: HashSet<String>,
+    assigns: HashSet<String>,
+    returns: bool,
+    leaves_loop: bool,
+    complains: bool,
+    channels: bool,
+    seen: HashSet<String>,
+    /// Inside a function they call: its own names, which hide the caller's.
+    hidden: HashSet<String>,
+}
+
+impl Effects {
+    /// `own` is true for the statements themselves, and false inside a function
+    /// they call: that function's declarations and returns are its own, but an
+    /// assignment in it can reach a caller's variable.
+    fn of_statements(
+        &mut self,
+        statements: &[Statement],
+        functions: &HashMap<String, FunctionDef>,
+        own: bool,
+    ) {
+        let outside = self.hidden.clone();
+        for statement in statements {
+            self.of_statement(statement, functions, own);
+        }
+        self.hidden = outside;
+    }
+
+    fn of_loop(&mut self, body: &[Statement], functions: &HashMap<String, FunctionDef>, own: bool) {
+        // `stop` inside a nested loop leaves only that loop.
+        let before = self.leaves_loop;
+        self.of_statements(body, functions, own);
+        self.leaves_loop = before;
+    }
+
+    fn of_statement(
+        &mut self,
+        statement: &Statement,
+        functions: &HashMap<String, FunctionDef>,
+        own: bool,
+    ) {
+        match statement {
+            Statement::VarDecl(v) => {
+                self.of_expr(&v.value, functions);
+                if own {
+                    self.declares.insert(v.name.clone());
+                } else {
+                    self.hidden.insert(v.name.clone());
+                }
+            }
+            Statement::Assignment(a) => {
+                if !self.hidden.contains(&a.target) {
+                    self.assigns.insert(a.target.clone());
+                }
+                self.of_expr(&a.value, functions);
+            }
+            Statement::Return(r) => {
+                self.returns |= own;
+                self.of_expr(&r.value, functions);
+            }
+            Statement::Conditional(c) => {
+                self.of_expr(&c.condition, functions);
+                self.of_statements(&c.then_branch, functions, own);
+                self.of_statements(c.else_branch.as_deref().unwrap_or(&[]), functions, own);
+            }
+            Statement::Loop(l) => {
+                self.of_expr(&l.count, functions);
+                self.of_loop(&l.body, functions, own);
+            }
+            Statement::While(w) => {
+                self.of_expr(&w.condition, functions);
+                self.of_loop(&w.body, functions, own);
+            }
+            Statement::AttemptBlock(a) => {
+                // It catches its own complaints.
+                let before = self.complains;
+                self.of_statements(&a.body, functions, own);
+                self.complains = before;
+            }
+            Statement::ConsentBlock(c) => self.of_statements(&c.body, functions, own),
+            Statement::Expression(e) => self.of_expr(e, functions),
+            Statement::SendMessage(s) => self.of_expr(&s.message, functions),
+            Statement::EmoteAnnotated(e) => self.of_statement(&e.statement, functions, own),
+            Statement::Decide(d) => {
+                self.of_expr(&d.scrutinee, functions);
+                for arm in &d.arms {
+                    self.of_statements(&arm.body, functions, own);
+                }
+            }
+            Statement::Break(_) | Statement::Continue(_) => self.leaves_loop |= own,
+            Statement::WorkerSpawn(_)
+            | Statement::ReceiveMessage(_)
+            | Statement::AwaitWorker(_)
+            | Statement::CancelWorker(_) => {}
+            Statement::Complain(_) => self.complains = true,
+        }
+    }
+
+    fn of_expr(&mut self, expr: &Spanned<Expr>, functions: &HashMap<String, FunctionDef>) {
+        match &expr.node {
+            Expr::Call(name, args) => {
+                for arg in args {
+                    self.of_expr(arg, functions);
+                }
+                self.channels |= uses_channel(name);
+                if self.seen.insert(name.clone()) {
+                    if let Some(function) = functions.get(name) {
+                        // Only its own names count, not those of a function
+                        // that called it, because it is looked at once.
+                        let names = function.params.iter().map(|p| p.name.clone());
+                        let outside = std::mem::replace(&mut self.hidden, names.collect());
+                        self.of_statements(&function.body, functions, false);
+                        self.hidden = outside;
+                    }
+                }
+            }
+            Expr::CallExpr(callee, args) => {
+                // Which function this is cannot be told, so it might use one.
+                self.channels = true;
+                self.of_expr(callee, functions);
+                for arg in args {
+                    self.of_expr(arg, functions);
+                }
+            }
+            Expr::Binary(_, a, b) | Expr::Index(a, b) => {
+                self.of_expr(a, functions);
+                self.of_expr(b, functions);
+            }
+            Expr::Unary(_, a)
+            | Expr::UnitMeasurement(a, _)
+            | Expr::Okay(a)
+            | Expr::Oops(a)
+            | Expr::Unwrap(a)
+            | Expr::FieldAccess(a, _) => self.of_expr(a, functions),
+            Expr::Array(items) => {
+                for item in items {
+                    self.of_expr(item, functions);
+                }
+            }
+            Expr::RecordLiteral(_, fields) => {
+                for (_, value) in fields {
+                    self.of_expr(value, functions);
+                }
+            }
+            // A closure works on copies of the variables it captured.
+            Expr::Lambda(_)
+            | Expr::Literal(_)
+            | Expr::Identifier(_)
+            | Expr::GratitudeLiteral(_) => {}
         }
     }
 }
@@ -1112,6 +1809,36 @@ mod tests {
         assert_eq!(interp.care_notices().len(), 1);
         assert!(interp.care_notices()[0].message.contains("Care note"));
         assert!(interp.care_notices()[0].message.contains("file.read"));
+    }
+
+    #[test]
+    fn anything_goes_refuses_the_library_without_asking() {
+        let file = std::env::temp_dir().join(format!("woke-refused-{}", std::process::id()));
+        let text = |s: &str| Spanned::new(Expr::Literal(Literal::String(s.to_string())), 0..0);
+        let write = |path: &str, what: Spanned<Expr>| {
+            Spanned::new(
+                Expr::Call("std.io.writeFile".to_string(), vec![text(path), what]),
+                0..1,
+            )
+        };
+        let path = file.to_str().unwrap();
+
+        let mut interp = Interpreter::anything_goes(Problems::default());
+        let refused = interp.eval_expr(&write(path, text("x"))).unwrap();
+        assert!(matches!(refused, Value::Missing(_)));
+        assert!(!file.exists());
+
+        // Control: the same call does write once it is allowed.
+        let allowed = crate::security::Capability::FileWrite(None);
+        interp.capabilities.grant("*", allowed, "test");
+        interp.eval_expr(&write(path, text("x"))).unwrap();
+        assert!(file.exists());
+        std::fs::remove_file(&file).unwrap();
+
+        // Even when allowed, a missing value is never handed to the library.
+        let gap = Spanned::new(Expr::Identifier("?1".to_string()), 0..0);
+        interp.eval_expr(&write(path, gap)).unwrap();
+        assert!(!file.exists());
     }
 
     #[test]
